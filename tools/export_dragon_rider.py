@@ -10,6 +10,14 @@ from pathlib import Path
 
 from PIL import Image
 
+from ob64_anim.env import safe_copy_file
+from ob64_anim.validate_importer import (
+    compose_video_rgb_stream,
+    encode_lossless_webm,
+    validate_class_archive,
+    verify_lossless_webm,
+)
+
 SIDES = {"Player_Left": "player", "Enemy_Right": "enemy"}
 LABELS = {
     0: "Idle", 5: "Advance", 11: "Return-to-formation", 17: "Hit-recoil", 18: "Recover-from-hit",
@@ -154,6 +162,21 @@ def main():
         stage = Path(tmp) / dest.name
         build(stage, read(args.catalog), args.art, args.routes, args.donor_class)
         shutil.copyfile(dest / "README.md", stage / "README.md")
+        # Generate native-resolution 60 fps lossless VP9 RGB preview WebMs for every sequence
+        index_data = json.loads((stage / "class-animations.json").read_text(encoding="utf-8"))
+        for seq in index_data["sequences"]:
+            body_zip = stage / seq["body"]
+            body_dir = body_zip.parent
+            with zipfile.ZipFile(body_zip) as bz:
+                bmeta = json.loads(bz.read("animation.json"))
+            sched = [(f["file"], int(f["durationTicks"])) for f in bmeta["frames"]]
+            canvas = (int(bmeta["width"]), int(bmeta["height"]))
+            weap_dir = (stage / seq["weapons"][0]["path"]).parent if seq.get("weapons") else None
+            parts = Path(seq["body"]).parts
+            out_webm = stage / parts[0] / f"{parts[1]}.webm"
+            rgb_stream = compose_video_rgb_stream(body_dir, weap_dir, sched, canvas)
+            encode_lossless_webm(out_webm, rgb_stream, canvas)
+            verify_lossless_webm(out_webm, rgb_stream, canvas, int(bmeta["totalTicks"]))
         files = sorted(f.relative_to(stage) for f in stage.rglob("*") if f.is_file())
         stale = {f.relative_to(dest) for f in dest.rglob("*") if f.is_file()} - set(files)
         require(not stale, f"Review stale files before publishing: {stale}")
@@ -161,17 +184,12 @@ def main():
         with zipfile.ZipFile(bundle, "w") as archive:
             for file in files:
                 add_member(archive, (Path(dest.name) / file).as_posix(), (stage / file).read_bytes())
-        with zipfile.ZipFile(bundle) as archive:
-            require(archive.testzip() is None and len(archive.namelist()) == len(files), bundle)
-            for file in files:
-                require(archive.read((Path(dest.name) / file).as_posix()) == (stage / file).read_bytes(), file)
+        validate_class_archive(bundle, dest.name, require_readme=True, require_webms=True, verify_webm_pixels=True)
         for file in files:
             out = dest / file
             if not out.exists() or out.read_bytes() != (stage / file).read_bytes():
-                out.parent.mkdir(parents=True, exist_ok=True)
-                (stage / file).replace(out)
-        args.download.parent.mkdir(parents=True, exist_ok=True)
-        bundle.replace(args.download)
+                safe_copy_file(stage / file, out)
+        safe_copy_file(bundle, args.download)
     print(f"Validated and exported {dest.name} to {args.download}")
 
 

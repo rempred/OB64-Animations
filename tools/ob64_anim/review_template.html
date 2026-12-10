@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITLE__ | OB64 Animation Review</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;max-width:1040px;padding:clamp(16px,4vw,42px);background:#171a20;color:#f3eee2;font:16px system-ui,sans-serif}
+h1{font:normal clamp(26px,5vw,44px) Georgia,serif;margin:0 0 20px}
+label{display:grid;gap:5px;color:#c0b9a8;font-size:14px}
+select,button{font:inherit;color:#f3eee2;background:#30333a;border:1px solid #646059;border-radius:5px;padding:8px}
+button{cursor:pointer}
+button:focus,select:focus,input:focus{outline:2px solid #dba765}
+header,footer{display:flex;gap:14px;align-items:end;flex-wrap:wrap}
+main{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:24px 0;max-width:960px}
+figure{margin:0;background:#26282e;padding:12px 6px 8px;border-radius:6px;display:grid;align-content:center;justify-items:center}
+figcaption{color:#c9c4b7;text-align:center;margin-top:6px;font-size:14px}
+canvas{image-rendering:pixelated;width:var(--sprite-width,112px);max-width:100%;height:auto;display:block;margin:auto}
+input[type=range]{accent-color:#dba765;width:min(44vw,380px)}
+p{color:#c9c4b7;font-size:14px}
+output{font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body>
+<h1 id="heading"></h1>
+<header>
+  <label>Combat sequence<select id="action"></select></label>
+  <label><span id="equip-label">Equipment</span><select id="weapon"></select></label>
+  <label>Show<select id="mode">
+    <option>Body and equipment</option>
+    <option>Body only</option>
+    <option>Equipment only</option>
+  </select></label>
+  <label>Sprite size<select id="zoom">
+    <option value="1">1x actual size</option>
+    <option value="2">2x</option>
+    <option value="4">4x</option>
+  </select></label>
+</header>
+<main>
+  <figure><canvas></canvas><figcaption>Player (rear quarter, left)</figcaption></figure>
+  <figure><canvas></canvas><figcaption>Enemy (front quarter, right)</figcaption></figure>
+</main>
+<footer>
+  <button id="play">Pause</button>
+  <button id="prev" aria-label="Previous frame">&lt;</button>
+  <button id="next" aria-label="Next frame">&gt;</button>
+  <label>Frame<input type="range" min="1" id="scrub" value="1"></label>
+  <output id="status"></output>
+</footer>
+<p id="note"></p>
+<script>
+const P = __PACKET__;
+const el = id => document.getElementById(id);
+el('heading').textContent = P.title;
+el('equip-label').textContent = P.equipLabel || 'Equipment';
+const action = el('action'), weapon = el('weapon'), mode = el('mode'), scrub = el('scrub'), zoom = el('zoom');
+for (const seq of P.sequences) {
+  const label = seq.selector === 'review' ? seq.name : `${seq.name} (${seq.selector})`;
+  action.add(new Option(label, seq.selector));
+}
+if (P.styles && P.styles.length) {
+  P.styles.forEach((name, idx) => weapon.add(new Option(name.replaceAll('_', ' '), idx + 1)));
+} else {
+  weapon.add(new Option('None', 0));
+  weapon.disabled = true;
+}
+const canvases = [...document.querySelectorAll('canvas')];
+canvases.forEach(c => { c.width = P.w; c.height = P.h; });
+document.body.style.setProperty('--sprite-width', `${P.w}px`);
+zoom.onchange = () => document.body.style.setProperty('--sprite-width', `${P.w * Number(zoom.value)}px`);
+
+let frames = [], playing = true, index = 0, mark = null, elapsed = 0, generation = 0, ended = false;
+const selected = () => P.sequences[action.selectedIndex];
+
+function draw() {
+  if (!frames.length) return;
+  const seq = selected();
+  canvases.forEach((canvas, v) => {
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, P.w, P.h);
+    const stamp = layer => {
+      if (frames[v][layer]) ctx.drawImage(frames[v][layer], index * P.w, 0, P.w, P.h, 0, 0, P.w, P.h);
+    };
+    if (mode.selectedIndex !== 2) stamp(0);
+    if (mode.selectedIndex !== 1 && Number(weapon.value) > 0) stamp(Number(weapon.value));
+  });
+  scrub.value = index + 1;
+  el('status').textContent = `${index + 1} / ${seq.ticks.length} (${seq.ticks[index]} ticks)`;
+  el('play').textContent = playing ? 'Pause' : ended ? 'Replay' : 'Play';
+}
+
+async function load() {
+  const current = ++generation, seq = selected();
+  frames = []; index = 0; elapsed = 0; mark = null; ended = false; playing = true;
+  scrub.value = 1; scrub.max = seq.ticks.length;
+  const images = await Promise.all(P.views.map(view => Promise.all(seq.art[view].map(async src => {
+    const image = new Image(); image.src = src; await image.decode(); return image;
+  }))));
+  if (current !== generation) return;
+  frames = images;
+  el('note').textContent = `${seq.ticks.reduce((a, b) => a + b, 0)} ticks at 60 Hz | ${seq.loop ? 'Loops' : 'Holds on final frame'}`;
+  draw();
+}
+
+function step(target) {
+  playing = false; ended = false; index = Math.min(Math.max(target, 0), selected().ticks.length - 1);
+  elapsed = 0; mark = null; draw();
+}
+
+function tick(now) {
+  if (playing && frames.length) {
+    const seq = selected();
+    if (mark !== null) elapsed += now - mark;
+    while (elapsed >= seq.ticks[index] * 1000 / 60) {
+      elapsed -= seq.ticks[index] * 1000 / 60;
+      if (index + 1 === seq.ticks.length && !seq.loop) {
+        ended = true; playing = false; elapsed = 0; draw(); break;
+      }
+      index = (index + 1) % seq.ticks.length; draw();
+    }
+    mark = now;
+  }
+  requestAnimationFrame(tick);
+}
+
+action.onchange = load;
+weapon.onchange = mode.onchange = draw;
+scrub.oninput = () => step(Number(scrub.value) - 1);
+el('prev').onclick = () => step(index - 1);
+el('next').onclick = () => step(index + 1);
+el('play').onclick = () => {
+  if (ended) { index = 0; elapsed = 0; ended = false; }
+  playing = !playing; mark = null; draw();
+};
+
+action.value = location.hash === '#sequence' ? 'review' : (P.defaultSelector || P.sequences[0].selector);
+load();
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

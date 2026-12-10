@@ -1,0 +1,33 @@
+# Local working artifacts and caches (never commit to the public pack repo)
+_work/
+work/
+_donors/
+donors/
+_staging/
+*.blend1
+*.blend2
+*.tmp
+*.log
+
+# Python caches and editable installs
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.venv/
+
+# Compiled local binaries and native importer build cache
+tools/ob64_anim/_build/
+tools/native_validator/build/
+*.dll
+*.so
+*.dylib
+*.obj
+*.lib
+*.exp
+*.pdb
+*.exe
+
+# OS junk
+.DS_Store
+Thumbs.db

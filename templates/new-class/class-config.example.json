@@ -1,0 +1,73 @@
+{
+  "class_name": "Example-Knight",
+  "class_title": "Example Knight",
+  "scene": {
+    "blend": "Example-Knight-r01.blend",
+    "rig": "Armature",
+    "body_objects": ["Character_Body"],
+    "equipment_objects": {
+      "Longsword": "Weapon_Sword"
+    }
+  },
+  "recipes_file": "recipes.json",
+  "canvas": [112, 104],
+  "anchor": [56, 83],
+  "cameras": {
+    "Player_Left": [0.98, 0.68, 0.39],
+    "Enemy_Right": [-0.96, -0.76, 0.40]
+  },
+  "render": {
+    "plate_size": [1280, 1120],
+    "plate_scale": 290.0,
+    "plate_center": [0.0, 0.0, 0.08],
+    "ground_z": -0.95,
+    "supersample": 10,
+    "equip_plate_suffix": "equip"
+  },
+  "metrics": {
+    "weapon_bone": "Weapon",
+    "weapon_grip_local": [0.0, 0.0, 0.0],
+    "weapon_tip_local": [0.0, 0.0, 1.0],
+    "hand_stations": {
+      "Hand.R": 0.08,
+      "Hand.L": -0.14
+    },
+    "root_bone": "Root",
+    "track_bones": {
+      "head": "Head",
+      "root": "Root"
+    },
+    "sole_z_max": -0.945,
+    "toe_y_max": -0.265,
+    "heel_y_min": 0.010
+  },
+  "verify": {
+    "max_pole_jump_deg": 75.0,
+    "max_wrist_angle_deg": 65.0,
+    "max_grip_gap": 0.008,
+    "forbidden_zones": [
+      {
+        "name": "helmet_and_head",
+        "bbox_min": [-0.30, -0.35, 0.58],
+        "bbox_max": [0.30, 0.35, 1.50],
+        "forbidden_bones": ["Upper arm.L", "Forearm.L", "Hand.L", "Upper arm.R", "Forearm.R", "Hand.R"]
+      }
+    ],
+    "finger_grip": {
+      "enabled": false
+    }
+  },
+  "pack": {
+    "weapon_layer": "Longsword",
+    "weapon_items": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    "behind": false,
+    "alpha_threshold_body": 80,
+    "alpha_threshold_equip": 64,
+    "brightness": 1.12,
+    "saturation": 1.14,
+    "unsharp": [0.72, 98, 5],
+    "arc_poses": {},
+    "combo_order": [0, 5, 40, 11, 12],
+    "readme_path": "../../Example-Knight/README.md"
+  }
+}

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ob64-anim"
+version = "0.1.0"
+description = "Headless Blender animation, verification, preview, and Lordly Caliber packaging toolkit for Ogre Battle 64 class packs."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+host-numpy = ["numpy>=1.26"]
+
+[project.scripts]
+ob64-anim = "ob64_anim.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["tools"]
+include = ["ob64_anim*"]
