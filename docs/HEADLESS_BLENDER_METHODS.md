@@ -59,10 +59,11 @@ Viewport cloth and rigid-body caches behave unpredictably in headless batch mode
 
 Never scale unproven motion across all 28 sequences in one blind pass, and never mistake a green JSON report (`passed: true`) for good animation:
 - **Prove the Core 3 first:** Before authoring all 25+ sequences, render and inspect a **1080p Core Motion Proof** covering `00-Idle`, `05-Advance`, and the primary attack (`40-*`) plus close-up frame strips. Confirm planted boots (zero ground skating), clean shoulder/pauldron/thigh deformation at close range, sweeping 3D blade plane alignment, and real anticipation/snap/follow-through timing.
-- **Inspect all three diagnostic sheets:** Every `ob64_anim verify` run produces `verification_report.json` plus:
-  1. **`diagnostic-telemetry.png`:** Per-action time-series plots of Head Z (bob rhythm), Left/Right Toe Z (alternating foot lifts and plants), and maximum per-frame limb pole-vector angle jump (highlighting knee/elbow pops).
-  2. **`diagnostic-filmstrip.jpg`:** Dense horizontal pose strips showing the full silhouette arc of key combat actions at a glance.
-  3. **`diagnostic-grips.jpg`:** Auto-cropped close-ups centered on the evaluated 3D weapon grip across key beats so hand wrap and wrist alignment are unmistakable.
+- **Inspect all four diagnostic sheets:** Every `ob64_anim verify` run produces `verification_report.json` plus:
+  1. **`diagnostic-chronophoto.png` (Timelapse Skeleton & Motion-Path Overlay):** 3-view (Side Profile, Front, Combat Camera) time-colored stick skeleton overlay (`blue -> cyan -> green -> amber -> red`) with tick-spaced 3D motion-path trails for Weapon Tip, Pelvis, Head, Shield/Hand.L, and Feet, plus `frozen_hold_ticks` and `upper_body_travel` stats. Use this view first to spot linear/robotic spacing, frozen statue holds, flat angular arcs, missing kinetic-chain overlap, and stiff upper bodies that isolated frame tiles hide.
+  2. **`diagnostic-telemetry.png`:** Per-action time-series plots of Head Z (bob rhythm), Left/Right Toe Z (alternating foot lifts and plants), and maximum per-frame limb pole-vector angle jump (highlighting knee/elbow pops).
+  3. **`diagnostic-filmstrip.jpg`:** Dense horizontal pose strips showing the full silhouette arc of key combat actions at a glance.
+  4. **`diagnostic-grips.jpg`:** Auto-cropped close-ups centered on the evaluated 3D weapon grip across key beats so hand wrap and wrist alignment are unmistakable.
 
 ## 8. Optional External Tools Evaluated (Not Required for Core Pipeline)
 

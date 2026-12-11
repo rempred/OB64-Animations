@@ -33,7 +33,12 @@ if HAS_PIL:
         validate_timed_track_zip,
         verify_lossless_webm,
     )
-    from ob64_anim.verify import generate_filmstrip_sheet, generate_telemetry_chart
+    from ob64_anim.verify import (
+        generate_chronophoto_sheet,
+        generate_donor_chronophoto,
+        generate_filmstrip_sheet,
+        generate_telemetry_chart,
+    )
 
 try:
     import numpy as np
@@ -355,6 +360,38 @@ class DiagnosticAndPreviewTests(unittest.TestCase):
             self.assertTrue(chart.is_file())
             with Image.open(chart) as cim:
                 self.assertEqual(cim.width, 960)
+
+            # Test Timelapse Skeleton / Chronophotography sheet generation
+            skel_report = {
+                "actions": {
+                    "40-Test-slash": {
+                        "selector": 40,
+                        "head_bob": 0.12,
+                        "frozen_hold_ticks": 0,
+                        "upper_body_travel": 2.4,
+                        "pole_spikes": [],
+                        "telemetry": [
+                            {
+                                "pose": f"p{i}",
+                                "hold": 2,
+                                "skeleton": {
+                                    "Root": [[0.0, 0.0, -0.15 + 0.02 * i], [0.0, 0.0, 0.05 + 0.02 * i]],
+                                    "Head": [[0.0, 0.0, 0.55], [0.0, 0.0, 0.90]],
+                                    "Sword": [[-0.2, -0.2 - 0.08 * i, 0.4 - 0.1 * i], [-0.1, -0.8 - 0.05 * i, 0.8 - 0.35 * i]],
+                                    "Foot.L": [[0.18, -0.15, -0.85], [0.18, -0.30, -0.95]],
+                                    "Foot.R": [[-0.18, 0.15, -0.85], [-0.18, 0.0, -0.95]],
+                                },
+                            }
+                            for i in range(4)
+                        ],
+                    }
+                }
+            }
+            chrono = generate_chronophoto_sheet(skel_report, root / "diagnostic-chronophoto.png", weapon_bone="Sword")
+            self.assertTrue(chrono.is_file())
+            with Image.open(chrono) as chim:
+                self.assertGreater(chim.width, 1500)
+                self.assertGreater(chim.height, 400)
 
             recipes = {
                 "00-Idle": {"selector": 0, "schedule": [["idle_01", 6], ["idle_02", 6]]},

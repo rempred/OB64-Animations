@@ -2,11 +2,300 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from PIL import Image, ImageDraw
 
 from .env import package_dir, read_json, run_blender_script
+
+
+def _time_ramp_rgb(u: float) -> tuple[int, int, int]:
+    """Perceptual blue -> cyan -> emerald -> amber -> crimson ramp across normalized time [0, 1]."""
+    stops = [
+        (0.00, (59, 130, 246)),   # Blue (start)
+        (0.25, (6, 182, 212)),    # Cyan
+        (0.50, (34, 197, 94)),    # Emerald (mid)
+        (0.75, (245, 158, 11)),   # Amber
+        (1.00, (239, 68, 68)),    # Crimson (end)
+    ]
+    t = max(0.0, min(1.0, float(u)))
+    for i in range(len(stops) - 1):
+        t0, c0 = stops[i]
+        t1, c1 = stops[i + 1]
+        if t0 <= t <= t1:
+            w = (t - t0) / max(t1 - t0, 1e-6)
+            return (
+                int(round(c0[0] + (c1[0] - c0[0]) * w)),
+                int(round(c0[1] + (c1[1] - c0[1]) * w)),
+                int(round(c0[2] + (c1[2] - c0[2]) * w)),
+            )
+    return stops[-1][1]
+
+
+def _ortho_basis(view_dir: tuple[float, float, float]) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    vx, vy, vz = view_dir
+    mag = math.sqrt(vx * vx + vy * vy + vz * vz) or 1.0
+    vx, vy, vz = vx / mag, vy / mag, vz / mag
+    # right = normalize(up_world x view_dir) so looking from +X toward origin puts -Y (forward) to the right
+    rx, ry, rz = -vy, vx, 0.0
+    rmag = math.sqrt(rx * rx + ry * ry + rz * rz)
+    if rmag < 1e-6:
+        rx, ry, rz = 1.0, 0.0, 0.0
+    else:
+        rx, ry, rz = rx / rmag, ry / rmag, rz / rmag
+    # up = view_dir x right
+    ux = vy * rz - vz * ry
+    uy = vz * rx - vx * rz
+    uz = vx * ry - vy * rx
+    umag = math.sqrt(ux * ux + uy * uy + uz * uz) or 1.0
+    return (rx, ry, rz), (ux / umag, uy / umag, uz / umag)
+
+
+def _render_chronophoto_panel(
+    skeletons: list[dict[str, list[list[float]]]],
+    view_dir: tuple[float, float, float],
+    panel_w: int,
+    panel_h: int,
+    title: str,
+    ground_z: float | None = None,
+    weapon_bone: str | None = None,
+    holds: list[int] | None = None,
+) -> Image.Image:
+    """Render one anti-aliased RGBA Timelapse Skeleton + Motion-Path panel."""
+    right, up = _ortho_basis(view_dir)
+
+    def proj_raw(pt: list[float]) -> tuple[float, float]:
+        return (
+            pt[0] * right[0] + pt[1] * right[1] + pt[2] * right[2],
+            pt[0] * up[0] + pt[1] * up[1] + pt[2] * up[2],
+        )
+
+    # Collect all 2D projected points to auto-frame with generous margin
+    all_u: list[float] = []
+    all_v: list[float] = []
+    for sk in skeletons:
+        for seg in sk.values():
+            for pt in seg:
+                u, v = proj_raw(pt)
+                all_u.append(u)
+                all_v.append(v)
+    if ground_z is not None:
+        _, gv = proj_raw([0.0, 0.0, ground_z])
+        all_v.append(gv)
+    if not all_u:
+        return Image.new("RGB", (panel_w, panel_h), "#171a21")
+
+    umin, umax = min(all_u), max(all_u)
+    vmin, vmax = min(all_v), max(all_v)
+    span_u = max(umax - umin, 0.35)
+    span_v = max(vmax - vmin, 0.35)
+    cu = 0.5 * (umin + umax)
+    cv = 0.5 * (vmin + vmax)
+    pad_top, pad_bot, pad_x = 34, 18, 22
+    scale = min((panel_w - 2 * pad_x) / (span_u * 1.18), (panel_h - pad_top - pad_bot) / (span_v * 1.18))
+
+    def to_px(pt: list[float]) -> tuple[float, float]:
+        u, v = proj_raw(pt)
+        px = panel_w * 0.5 + (u - cu) * scale
+        py = pad_top + (panel_h - pad_top - pad_bot) * 0.5 - (v - cv) * scale
+        return (px, py)
+
+    base = Image.new("RGBA", (panel_w, panel_h), (20, 23, 30, 255))
+    ov = Image.new("RGBA", (panel_w, panel_h), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+
+    # Subtle reference grid
+    for step in range(-4, 5):
+        gx = panel_w * 0.5 + step * 0.25 * scale
+        if 8 < gx < panel_w - 8:
+            od.line([(gx, pad_top), (gx, panel_h - 8)], fill=(42, 48, 62, 110), width=1)
+        gy = pad_top + (panel_h - pad_top - pad_bot) * 0.5 - step * 0.25 * scale
+        if pad_top < gy < panel_h - 8:
+            od.line([(8, gy), (panel_w - 8, gy)], fill=(42, 48, 62, 110), width=1)
+
+    # Ground plane line
+    if ground_z is not None:
+        _, gpy = to_px([0.0, 0.0, ground_z])
+        if pad_top < gpy < panel_h - 4:
+            od.line([(10, gpy), (panel_w - 10, gpy)], fill=(230, 100, 100, 180), width=2)
+            od.text((14, max(pad_top, gpy - 14)), "ground", fill=(230, 120, 120, 210))
+
+    n = len(skeletons)
+    weapon_candidates = {weapon_bone} if weapon_bone else {"Sword", "Katana", "Spear", "Staff", "Weapon"}
+
+    # Draw overlaid time-colored stick skeletons (chronophotography / onion-skin!)
+    for idx, sk in enumerate(skeletons):
+        u = idx / float(max(1, n - 1))
+        r, g, b = _time_ramp_rgb(u)
+        is_endpoint = idx == 0 or idx == n - 1
+        alpha = 215 if is_endpoint else 112
+        width = 3 if is_endpoint else 2
+        for bname, seg in sk.items():
+            p0 = to_px(seg[0])
+            p1 = to_px(seg[1])
+            if bname in weapon_candidates:
+                w_alpha = 235 if is_endpoint else 155
+                od.line([p0, p1], fill=(min(255, r + 55), min(255, g + 55), min(255, b + 55), w_alpha), width=2 if not is_endpoint else 3)
+            else:
+                od.line([p0, p1], fill=(r, g, b, alpha), width=width)
+            # Subtle joint dot at bone head
+            od.ellipse([p0[0] - 2, p0[1] - 2, p0[0] + 2, p0[1] + 2], fill=(r, g, b, min(255, alpha + 30)))
+
+    # Draw bold 3D Motion Paths (trajectories + per-pose spacing dots!)
+    w_key = next((wk for wk in weapon_candidates if wk and skeletons and wk in skeletons[0]), None)
+    trails: list[tuple[str, str, int, tuple[int, int, int, int]]] = [
+        ("Root", "Root", 0, (232, 121, 249, 235)),         # Pelvis / COM (magenta)
+        ("Head", "Head", 1, (56, 189, 248, 225)),          # Head tip (cyan)
+        ("Foot.L", "Foot.L", 1, (134, 239, 172, 230)),     # Left toe (lime)
+        ("Foot.R", "Foot.R", 1, (253, 186, 116, 230)),     # Right toe (orange)
+        ("Hand.L", "Forearm.L", 1, (147, 197, 253, 215)),  # Shield / L wrist (sky)
+    ]
+    if w_key:
+        trails.append(("Weapon", w_key, 1, (254, 240, 138, 250)))  # Weapon tip (bright gold!)
+    elif skeletons and "Hand.R" in skeletons[0]:
+        trails.append(("Hand.R", "Hand.R", 1, (254, 240, 138, 240)))
+
+    for _, bkey, end_idx, col in trails:
+        pts = [to_px(sk[bkey][end_idx]) for sk in skeletons if bkey in sk]
+        if len(pts) >= 2:
+            od.line(pts, fill=col, width=2)
+            for idx, pt in enumerate(pts):
+                u = idx / float(max(1, len(pts) - 1))
+                r, g, b = _time_ramp_rgb(u)
+                # Slightly larger dot when hold ticks are long -> visually exposes holds/ease clusters!
+                rad = 4 if (holds and idx < len(holds) and holds[idx] >= 5) else 2.6
+                od.ellipse([pt[0] - rad, pt[1] - rad, pt[0] + rad, pt[1] + rad], fill=(r, g, b, 245), outline=col)
+
+    out = Image.alpha_composite(base, ov).convert("RGB")
+    draw = ImageDraw.Draw(out)
+    draw.rectangle((0, 0, panel_w - 1, panel_h - 1), outline="#3a4152")
+    draw.rectangle((1, 1, panel_w - 2, 26), fill="#232834")
+    draw.text((10, 6), title, fill="#e8edf8")
+    return out
+
+
+def generate_chronophoto_sheet(
+    report: dict,
+    out_png: Path,
+    focus_actions: list[str] | None = None,
+    camera_view: tuple[float, float, float] = (0.98, 0.68, 0.39),
+    ground_z: float | None = -0.95068,
+    weapon_bone: str | None = None,
+) -> Path:
+    """Render a 3-view Timelapse Skeleton + Motion-Path Overlay (Chronophotography) sheet.
+
+    Overlaps every pose's stick skeleton color-ramped across time (blue -> cyan -> green ->
+    amber -> red) plus tick-spaced 3D trajectories for Pelvis, Head, Feet, Shield/Hand.L,
+    and Weapon Tip across Side Profile, Front, and Combat Camera views.
+    """
+    actions = report.get("actions", {})
+    names = focus_actions or [k for k in actions if actions[k].get("selector") in (0, 5, 40, 11)] or list(actions)[:4]
+    names = [n for n in names if n in actions and any("skeleton" in r for r in actions[n].get("telemetry", []))]
+    if not names:
+        return out_png
+
+    pw, ph = 540, 390
+    header_h = 62
+    row_head_h = 28
+    total_w = 16 + pw * 3 + 20
+    total_h = header_h + len(names) * (row_head_h + ph + 14) + 12
+
+    sheet = Image.new("RGB", (total_w, total_h), "#151820")
+    draw = ImageDraw.Draw(sheet)
+    draw.text((16, 10), "OB64 Timelapse Skeleton & Motion-Path Chronophotography (Agent Spacing / Arc / Overlap Diagnostic)", fill="#f2f5ff")
+    draw.text(
+        (16, 32),
+        "Time: Blue(start) -> Cyan -> Green -> Amber -> Red(end)   |   Trails: Gold=Weapon Tip  Magenta=Pelvis  Cyan=Head  Lime=L_Foot  Orange=R_Foot  Sky=L_Hand/Shield",
+        fill="#a8b4cc",
+    )
+    # Draw small color legend strip at top-right
+    lx0, lx1 = total_w - 220, total_w - 20
+    for x in range(lx0, lx1):
+        col = _time_ramp_rgb((x - lx0) / max(1, lx1 - lx0 - 1))
+        draw.line([(x, 12), (x, 26)], fill=col)
+    draw.rectangle((lx0, 12, lx1, 26), outline="#606a80")
+
+    views = [
+        ("Side Profile (+X, facing left -Y)", (1.0, 0.0, 0.0)),
+        ("Front View (-Y)", (0.0, -1.0, 0.0)),
+        ("Combat Camera (Player_Left)", camera_view),
+    ]
+
+    for r_idx, act_name in enumerate(names):
+        rep = actions[act_name]
+        tel = rep.get("telemetry", [])
+        skels = [r["skeleton"] for r in tel if "skeleton" in r]
+        holds = [int(r.get("hold", 1)) for r in tel if "skeleton" in r]
+        y0 = header_h + r_idx * (row_head_h + ph + 14)
+        total_ticks = sum(holds)
+        summary = (
+            f"{act_name}  ({len(skels)} poses / {total_ticks} ticks)  |  "
+            f"head_bob={rep.get('head_bob', 0.0):.3f}  |  "
+            f"frozen_hold={rep.get('frozen_hold_ticks', 0)}t  |  "
+            f"upper_body_travel={rep.get('upper_body_travel', 0.0):.2f}m  |  "
+            f"pole_spikes={len(rep.get('pole_spikes', []))}"
+        )
+        draw.text((16, y0 + 5), summary, fill="#f0e6d2")
+
+        for c_idx, (vtitle, vdir) in enumerate(views):
+            panel = _render_chronophoto_panel(
+                skels,
+                view_dir=vdir,
+                panel_w=pw,
+                panel_h=ph,
+                title=vtitle,
+                ground_z=ground_z,
+                weapon_bone=weapon_bone,
+                holds=holds,
+            )
+            sheet.paste(panel, (16 + c_idx * (pw + 8), y0 + row_head_h))
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_png)
+    return out_png
+
+
+def generate_donor_chronophoto(
+    donor_json: Path,
+    out_png: Path,
+    title: str | None = None,
+    max_frames: int = 20,
+    camera_view: tuple[float, float, float] = (0.98, 0.68, 0.39),
+) -> Path:
+    """Render a 3-view Timelapse Skeleton sheet directly from a sampled donor JSON."""
+    data = read_json(donor_json)
+    samples = data.get("samples", [])[:max_frames]
+    skels: list[dict[str, list[list[float]]]] = []
+    min_z = float("inf")
+    for s in samples:
+        sk: dict[str, list[list[float]]] = {}
+        for bn, bd in s.get("bones", {}).items():
+            h, t = bd["head"], bd["tail"]
+            sk[bn] = [h, t]
+            min_z = min(min_z, float(h[2]), float(t[2]))
+        skels.append(sk)
+
+    act_label = title or f"Donor: {data.get('action', donor_json.stem)} ({data.get('preset', '')})"
+    fake_report = {
+        "actions": {
+            act_label: {
+                "selector": 5,
+                "head_bob": 0.0,
+                "frozen_hold_ticks": 0,
+                "upper_body_travel": 0.0,
+                "pole_spikes": [],
+                "telemetry": [{"skeleton": sk, "hold": 2} for sk in skels],
+            }
+        }
+    }
+    return generate_chronophoto_sheet(
+        fake_report,
+        out_png,
+        focus_actions=[act_label],
+        camera_view=camera_view,
+        ground_z=min_z if min_z < 1e6 else 0.0,
+    )
 
 
 def generate_telemetry_chart(report: dict, out_png: Path, focus_actions: list[str] | None = None) -> Path:
@@ -256,6 +545,16 @@ def verify_class(
     report = read_json(report_path)
 
     generate_telemetry_chart(report, out_dir / "diagnostic-telemetry.png", focus_actions=actions)
+    cam_views = cfg.get("cameras", {})
+    primary_cam = tuple(float(v) for v in cam_views.get("Player_Left", next(iter(cam_views.values()), [0.98, 0.68, 0.39])))
+    generate_chronophoto_sheet(
+        report,
+        out_dir / "diagnostic-chronophoto.png",
+        focus_actions=actions,
+        camera_view=primary_cam,
+        ground_z=cfg.get("render", {}).get("ground_z", -0.95068),
+        weapon_bone=cfg.get("metrics", {}).get("weapon_bone"),
+    )
 
     if plates_dir and (plates_dir / "Player_Left").is_dir():
         recipes_file = cfg.get("recipes_file")

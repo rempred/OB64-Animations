@@ -269,6 +269,18 @@ def main() -> None:
             if "Root" in pb:
                 rec["root_z"] = float((rig.matrix_world @ pb["Root"].head).z)
 
+            # Capture full evaluated 3D skeleton endpoints for Timelapse Skeleton / Chronophotography view
+            skel: dict[str, list[list[float]]] = {}
+            for bname in pb.keys():
+                b = pb[bname]
+                h_pt = rig.matrix_world @ b.head
+                t_pt = rig.matrix_world @ b.tail
+                skel[bname] = [
+                    [round(float(h_pt.x), 4), round(float(h_pt.y), 4), round(float(h_pt.z), 4)],
+                    [round(float(t_pt.x), 4), round(float(t_pt.y), 4), round(float(t_pt.z), 4)],
+                ]
+            rec["skeleton"] = skel
+
             if boot_zones:
                 sole_rec: dict[str, list[float]] = {}
                 for zname, zmask in boot_zones.items():
@@ -340,6 +352,30 @@ def main() -> None:
         head_zs = [r["head_z"] for r in frame_telemetry if "head_z" in r]
         head_bob = (max(head_zs) - min(head_zs)) if head_zs else 0.0
 
+        # Anti-robotic motion quality diagnostics (moving holds & upper-body arc energy)
+        frozen_hold_ticks = 0
+        cur_frozen = 0
+        upper_travel = 0.0
+        track_keys = [k for k in ("Root", "Head", "Hand.L", "Hand.R", "Forearm.L", weapon_bone) if k and k in pb]
+        upper_keys = [k for k in ("Head", "Hand.L", "Hand.R", "Forearm.L", weapon_bone) if k and k in pb]
+        for i in range(1, len(frame_telemetry)):
+            s0 = frame_telemetry[i - 1].get("skeleton", {})
+            s1 = frame_telemetry[i].get("skeleton", {})
+            max_d = 0.0
+            for k in track_keys:
+                if k in s0 and k in s1:
+                    d0 = float(np.linalg.norm(np.array(s1[k][0]) - np.array(s0[k][0])))
+                    d1 = float(np.linalg.norm(np.array(s1[k][1]) - np.array(s0[k][1])))
+                    max_d = max(max_d, d0, d1)
+            if max_d < 0.0015:
+                cur_frozen += int(frame_telemetry[i - 1].get("hold", 0))
+                frozen_hold_ticks = max(frozen_hold_ticks, cur_frozen)
+            else:
+                cur_frozen = 0
+            for k in upper_keys:
+                if k in s0 and k in s1:
+                    upper_travel += float(np.linalg.norm(np.array(s1[k][1]) - np.array(s0[k][1])))
+
         # Check trailing foot extension on Advance / Run actions
         rear_ankle_issues = []
         if job.get("selector") == 5 and boot_zones:
@@ -363,6 +399,8 @@ def main() -> None:
             "selector": job.get("selector"),
             "frames": len(frame_telemetry),
             "head_bob": round(head_bob, 4),
+            "frozen_hold_ticks": int(frozen_hold_ticks),
+            "upper_body_travel": round(upper_travel, 3),
             "worst_grip_gap": round(worst_grip_gap, 6),
             "worst_wrist_deg": round(worst_wrist, 2),
             "min_finger_curl_deg": round(min_curl, 2) if min_curl < 180.0 else None,
