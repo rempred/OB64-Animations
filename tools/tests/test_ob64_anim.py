@@ -487,6 +487,27 @@ class DiagnosticAndPreviewTests(unittest.TestCase):
         self.assertAlmostEqual(stance_low, -0.95, places=3)
         self.assertGreater(swing_low, -0.945)
 
+        # Ensure backward-drifting donor knee hints never invert the knee pole (+Y)
+        bad_donor = {
+            "Thigh.R": {"head": [-0.12, 0.0, 1.0], "tail": [-0.12, 0.4, 0.55], "rotation": [1, 0, 0, 0]},
+            "Shin.R": {"head": [-0.12, 0.4, 0.55], "tail": [-0.12, 0.2, 0.1], "rotation": [1, 0, 0, 0]},
+            "Foot.R": {"head": [-0.12, 0.2, 0.1], "tail": [-0.12, 0.05, 0.05], "rotation": [0.95, 0.30, 0, 0]},
+        }
+        m_th_r, m_sh_r, _ = solve_donor_run_leg_foot(
+            bad_donor, "R", phase=5, support_ticks=10,
+            rest_hip=np.array([-0.16, -0.02, -0.17]),
+            rest_knee=np.array([-0.195, -0.02, -0.51]),
+            rest_ankle=np.array([-0.205, -0.02, -0.84]),
+            root_mat=mat4_translation((0, 0, -0.05)), ground_z=-0.95,
+        )
+        hip_w = apply_point(m_th_r, [-0.16, -0.02, -0.17])
+        knee_w = apply_point(m_th_r, [-0.195, -0.02, -0.51])
+        ankle_w = apply_point(m_sh_r, [-0.205, -0.02, -0.84])
+        axis = ankle_w - hip_w
+        axis /= np.linalg.norm(axis)
+        pole = (knee_w - hip_w) - axis * float(np.dot(knee_w - hip_w, axis))
+        self.assertLess(float(pole[1]), 0.0)
+
         # 5) Quaternion world interpolation & analytical smooth-ramp skinning
         m_mid = interp_world_transform(np.eye(4), mat4_rot_xyz(0, 0, 90), 0.5, (0, 0, 0))
         self.assertAlmostEqual(float(m_mid[0, 0]), math.cos(math.radians(45)), places=4)

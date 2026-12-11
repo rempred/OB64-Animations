@@ -591,17 +591,25 @@ def solve_donor_run_leg_foot(
             if low < ground_z + 0.010:
                 foot_mat = mat4_translation((0.0, 0.0, (ground_z + 0.010) - low)) @ foot_mat
 
-    # Step 3: Knee pole blends donor knee hint cleanly into travel plane at full extension
+    # Step 3: Knee pole always stays on the anatomical forward (-Y) side of the hip->ankle axis,
+    # blending cleanly into the travel plane at full extension so knees NEVER flip backward!
     hip_w = apply_point(root_mat, r_h)
     ankle_w = apply_point(foot_mat, r_a)
-    knee_hint = (donor_knee - donor_hip) * 0.35 + np.array([sign * 0.024, 0.0, 0.0], dtype=np.float64)
-    if target_pitch is not None and target_pitch > 30.0:
-        axis = normalize(ankle_w - hip_w)
-        ref_fwd = np.array([0.14 + sign * 0.06, -1.0, 0.0], dtype=np.float64)
-        pole_n = normalize(reject(knee_hint, axis))
-        fwd_n = normalize(reject(ref_fwd, axis))
-        w = min(1.0, max(0.0, (target_pitch - 30.0) / 60.0)) * 0.90
-        knee_hint = normalize((1.0 - w) * pole_n + w * fwd_n)
+    axis = normalize(ankle_w - hip_w)
+    ref_fwd = np.array([0.10 + sign * 0.06, -1.0, 0.0], dtype=np.float64)
+    fwd_n = normalize(reject(ref_fwd, axis))
+
+    raw_hint = (donor_knee - donor_hip) * 0.35 + np.array([sign * 0.024, 0.0, 0.0], dtype=np.float64)
+    pole_proj = reject(raw_hint, axis)
+    if _norm(pole_proj) < 1e-4 or float(np.dot(normalize(pole_proj), fwd_n)) < 0.25:
+        knee_hint = fwd_n
+    else:
+        pole_n = normalize(pole_proj)
+        if target_pitch is not None and target_pitch > 30.0:
+            w = min(1.0, max(0.0, (target_pitch - 30.0) / 60.0)) * 0.90
+            knee_hint = normalize((1.0 - w) * pole_n + w * fwd_n)
+        else:
+            knee_hint = normalize(0.75 * pole_n + 0.25 * fwd_n)
 
     return solve_pinned_leg(root_mat, r_h, r_k, r_a, foot_mat, knee_hint)
 
