@@ -229,12 +229,19 @@ def generate_chronophoto_sheet(
         holds = [int(r.get("hold", 1)) for r in tel if "skeleton" in r]
         y0 = header_h + r_idx * (row_head_h + ph + 14)
         total_ticks = sum(holds)
+        strain_info = rep.get("mesh_strain", {})
+        loco_info = rep.get("locomotion_audit", {})
+        extra = ""
+        if strain_info:
+            extra += f"  |  strain_p99={strain_info.get('worst_p99', 1.0):.2f}x(waist={strain_info.get('worst_waist_p99', 1.0):.2f}x,max={strain_info.get('worst_max', 1.0):.2f}x)"
+        if loco_info and rep.get("selector") in (5, 11):
+            extra += f"  |  sway={loco_info.get('pelvis_lat_sway', 0.0):.3f}m roll={loco_info.get('max_chest_roll_deg', 0.0):.1f}d sweep={loco_info.get('weapon_sweep_deg', 0.0):.1f}d"
         summary = (
             f"{act_name}  ({len(skels)} poses / {total_ticks} ticks)  |  "
             f"head_bob={rep.get('head_bob', 0.0):.3f}  |  "
-            f"frozen_hold={rep.get('frozen_hold_ticks', 0)}t  |  "
-            f"upper_body_travel={rep.get('upper_body_travel', 0.0):.2f}m  |  "
-            f"pole_spikes={len(rep.get('pole_spikes', []))}"
+            f"frozen={rep.get('frozen_hold_ticks', 0)}t  |  "
+            f"poles={len(rep.get('pole_spikes', []))}"
+            f"{extra}"
         )
         draw.text((16, y0 + 5), summary, fill="#f0e6d2")
 
@@ -526,6 +533,298 @@ def generate_grip_closeup_sheet(
     return out_jpg
 
 
+def _strain_color_rgba(ratio: float) -> tuple[int, int, int, int]:
+    if ratio >= 2.20:
+        return (255, 56, 68, 240)
+    if ratio >= 1.70:
+        return (255, 148, 42, 225)
+    return (250, 224, 72, 200)
+
+
+def generate_strain_heatmap_sheet(
+    report: dict,
+    out_png: Path,
+    focus_actions: list[str] | None = None,
+    camera_view: tuple[float, float, float] = (0.98, 0.68, 0.39),
+    ground_z: float | None = -0.95068,
+) -> Path:
+    """Render a 3-view Mesh Edge-Strain Heatmap & Culprit Weight Diagnostic sheet.
+
+    Plots stretched mesh edge midpoints (>1.35x yellow, >1.70x orange, >2.20x crimson)
+    overlaid on the worst-strain pose's 3-view skeleton, with culprit vertex-group
+    weights and locomotion anti-waddle / weapon-carry audit values.
+    """
+    actions = report.get("actions", {})
+    names = focus_actions or [k for k in actions if actions[k].get("selector") in (5, 40, 11, 0)] or list(actions)[:4]
+    names = [n for n in names if n in actions and actions[n].get("mesh_strain")]
+    if not names:
+        return out_png
+
+    pw, ph = 460, 340
+    header_h = 66
+    row_head_h = 46
+    total_w = 16 + pw * 3 + 20
+    total_h = header_h + len(names) * (row_head_h + ph + 14) + 12
+
+    sheet = Image.new("RGB", (total_w, total_h), "#151820")
+    draw = ImageDraw.Draw(sheet)
+    status_col = "#59d98e" if report.get("passed", True) else "#ff6b6b"
+    pv = report.get("skin", {}).get("preserve_volume", False)
+    draw.text(
+        (16, 10),
+        f"OB64 Mesh Edge-Strain Heatmap & Locomotion Guardrails  |  passed={report.get('passed')}  |  preserve_volume(DQ)={pv}",
+        fill=status_col,
+    )
+    draw.text(
+        (16, 34),
+        "Strain Dots: Yellow = 1.35x..1.70x   |   Orange = 1.70x..2.20x   |   Crimson = >2.20x (taffy pull / weight bleed)",
+        fill="#a8b4cc",
+    )
+
+    views = [
+        ("Side Profile (+X)", (1.0, 0.0, 0.0)),
+        ("Front View (-Y)", (0.0, -1.0, 0.0)),
+        ("Combat Camera", camera_view),
+    ]
+
+    for r_idx, act_name in enumerate(names):
+        rep = actions[act_name]
+        ms = rep["mesh_strain"]
+        wf = ms.get("worst_frame", {})
+        loco = rep.get("locomotion_audit", {})
+        y0 = header_h + r_idx * (row_head_h + ph + 14)
+
+        culprits = wf.get("culprits", [])
+        top_c = culprits[0] if culprits else {}
+        c_str = f"top_culprit={top_c.get('ratio', 1.0):.2f}x@{top_c.get('rest_pos', [])} {top_c.get('weights', {})}" if top_c else "no_edges>1.35x"
+        bands = wf.get("bands", {})
+        b_summary = "  ".join(f"{bk}:{bv.get('p99', 1.0):.2f}/{bv.get('max', 1.0):.2f}x" for bk, bv in bands.items())
+        line1 = (
+            f"{act_name} (worst={wf.get('pose', '?')})  |  p99={ms.get('worst_p99', 1.0):.3f}x  "
+            f"waist_p99={ms.get('worst_waist_p99', 1.0):.3f}x  max={ms.get('worst_max', 1.0):.2f}x  "
+            f"over_peak={ms.get('worst_over_peak_edges', 0)}  |  "
+            f"sway={loco.get('pelvis_lat_sway', 0.0):.3f}m  roll={loco.get('max_chest_roll_deg', 0.0):.1f}d  "
+            f"opp_roll={loco.get('max_opposing_roll_deg', 0.0):.1f}d  sweep={loco.get('weapon_sweep_deg', 0.0):.1f}d  "
+            f"grip={loco.get('weapon_grip_travel', 0.0):.3f}m"
+        )
+        line2 = f"  Bands(p99/max): {b_summary}  |  {c_str}"
+        draw.text((16, y0 + 2), line1[:195], fill="#f0e6d2")
+        draw.text((16, y0 + 22), line2[:200], fill="#9cb0cc")
+
+        # Find skeleton for the worst-strain pose
+        tel = rep.get("telemetry", [])
+        target_pose = wf.get("pose")
+        skel = next((t["skeleton"] for t in tel if t.get("pose") == target_pose and "skeleton" in t), None)
+        if skel is None and tel:
+            skel = tel[0].get("skeleton", {})
+        hot_pts = wf.get("hot_points", [])
+
+        for c_idx, (vtitle, vdir) in enumerate(views):
+            right, up = _ortho_basis(vdir)
+
+            def proj_raw(pt: list[float]) -> tuple[float, float]:
+                return (
+                    pt[0] * right[0] + pt[1] * right[1] + pt[2] * right[2],
+                    pt[0] * up[0] + pt[1] * up[1] + pt[2] * up[2],
+                )
+
+            all_u: list[float] = []
+            all_v: list[float] = []
+            if skel:
+                for seg in skel.values():
+                    for pt in seg:
+                        u, v = proj_raw(pt)
+                        all_u.append(u)
+                        all_v.append(v)
+            for hp in hot_pts:
+                u, v = proj_raw(hp[:3])
+                all_u.append(u)
+                all_v.append(v)
+            if ground_z is not None:
+                _, gv = proj_raw([0.0, 0.0, ground_z])
+                all_v.append(gv)
+            if not all_u:
+                panel = Image.new("RGB", (pw, ph), "#171a21")
+            else:
+                umin, umax = min(all_u), max(all_u)
+                vmin, vmax = min(all_v), max(all_v)
+                span_u = max(umax - umin, 0.35)
+                span_v = max(vmax - vmin, 0.35)
+                cu, cv = 0.5 * (umin + umax), 0.5 * (vmin + vmax)
+                pad_top, pad_bot, pad_x = 30, 14, 18
+                scale = min((pw - 2 * pad_x) / (span_u * 1.18), (ph - pad_top - pad_bot) / (span_v * 1.18))
+
+                def to_px(pt: list[float]) -> tuple[float, float]:
+                    u, v = proj_raw(pt)
+                    return (
+                        pw * 0.5 + (u - cu) * scale,
+                        pad_top + (ph - pad_top - pad_bot) * 0.5 - (v - cv) * scale,
+                    )
+
+                base = Image.new("RGBA", (pw, ph), (20, 23, 30, 255))
+                ov = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+                od = ImageDraw.Draw(ov)
+                if ground_z is not None:
+                    _, gpy = to_px([0.0, 0.0, ground_z])
+                    if pad_top < gpy < ph - 4:
+                        od.line([(10, gpy), (pw - 10, gpy)], fill=(200, 90, 90, 150), width=1)
+                if skel:
+                    for seg in skel.values():
+                        p0, p1 = to_px(seg[0]), to_px(seg[1])
+                        od.line([p0, p1], fill=(120, 145, 185, 190), width=2)
+                # Plot stretched edge points (lowest ratio first so crimson hotspots render on top)
+                for hp in sorted(hot_pts, key=lambda x: x[3]):
+                    px, py = to_px(hp[:3])
+                    col = _strain_color_rgba(float(hp[3]))
+                    rad = 4.2 if hp[3] >= 2.20 else (3.0 if hp[3] >= 1.70 else 2.2)
+                    od.ellipse([px - rad, py - rad, px + rad, py + rad], fill=col)
+                panel = Image.alpha_composite(base, ov).convert("RGB")
+                pdraw = ImageDraw.Draw(panel)
+                pdraw.rectangle((0, 0, pw - 1, ph - 1), outline="#3a4152")
+                pdraw.rectangle((1, 1, pw - 2, 24), fill="#232834")
+                pdraw.text((8, 5), f"{vtitle} | {wf.get('pose', '?')} ({len(hot_pts)} hot samples)", fill="#e8edf8")
+            sheet.paste(panel, (16 + c_idx * (pw + 8), y0 + row_head_h))
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_png)
+    return out_png
+
+
+def generate_onionskin_sheet(
+    plates_dir: Path,
+    recipes: dict,
+    report: dict,
+    out_png: Path,
+    action_names: list[str] | None = None,
+    equip_suffix: str = "equip",
+    view: str = "Player_Left",
+) -> Path:
+    """Render a Rendered-Mesh Onion-Skin Timelapse + 640px Worst-Strain Close-Up sheet.
+
+    Composites 5 evenly spaced rendered armor plates with time-ramped alpha on the left
+    (exposing actual silhouette waddle, waist deformation, and blade sweep envelope),
+    paired with a full-detail close-up of the worst-strain pose on the right.
+    """
+    vdir = plates_dir / view
+    if not vdir.is_dir():
+        return out_png
+    chosen = action_names or [k for k in recipes if recipes[k].get("selector") in (5, 40, 11, 0)] or list(recipes)[:4]
+    chosen = [a for a in chosen if a in recipes]
+    if not chosen:
+        return out_png
+
+    def load_plate(pose_name: str) -> Image.Image | None:
+        bp = vdir / f"{pose_name}.body.png"
+        if not bp.is_file():
+            return None
+        im = Image.open(bp).convert("RGBA")
+        ep = vdir / f"{pose_name}.{equip_suffix}.png"
+        if ep.is_file():
+            im = Image.alpha_composite(im, Image.open(ep).convert("RGBA"))
+        return im
+
+    cell_w, cell_h = 620, 560
+    header_h = 54
+    row_head_h = 28
+    total_w = 16 + cell_w * 2 + 12 + 16
+    total_h = header_h + len(chosen) * (row_head_h + cell_h + 14) + 12
+    sheet = Image.new("RGB", (total_w, total_h), "#161922")
+    draw = ImageDraw.Draw(sheet)
+    draw.text(
+        (16, 10),
+        f"OB64 Rendered Mesh Onion-Skin Timelapse & Worst-Strain Close-Up ({view})",
+        fill="#f2f5ff",
+    )
+    draw.text(
+        (16, 30),
+        "Left: 5-pose rendered mesh overlay across cycle (exposes torso lean, waddle & sword sweep)  |  Right: High-res close-up of worst-strain pose",
+        fill="#a8b4cc",
+    )
+
+    actions_rep = report.get("actions", {})
+    for r_idx, act_name in enumerate(chosen):
+        sched = recipes[act_name]["schedule"]
+        n = len(sched)
+        if n == 0:
+            continue
+        idxs = sorted({int(round(i * (n - 1) / 4.0)) for i in range(min(5, n))})
+        loaded = [(sched[i][0], load_plate(sched[i][0])) for i in idxs]
+        loaded = [(pn, im) for pn, im in loaded if im is not None]
+        if not loaded:
+            continue
+
+        # Unified crop box across the 5 frames so motion amplitude is honest
+        l_min, t_min, r_max, b_max = 10**9, 10**9, 0, 0
+        for _, im in loaded:
+            bb = im.getbbox()
+            if bb:
+                l_min = min(l_min, bb[0])
+                t_min = min(t_min, bb[1])
+                r_max = max(r_max, bb[2])
+                b_max = max(b_max, bb[3])
+        w0, h0 = loaded[0][1].size
+        pad = 36
+        crop_box = (max(0, l_min - pad), max(0, t_min - pad), min(w0, r_max + pad), min(h0, b_max + pad))
+
+        # Build time-weighted rendered onion-skin composite
+        onion_canvas = Image.new("RGBA", (crop_box[2] - crop_box[0], crop_box[3] - crop_box[1]), (34, 38, 48, 255))
+        alphas = [0.24, 0.34, 0.48, 0.65, 1.0]
+        tints = [(110, 165, 255), (90, 220, 235), (120, 230, 155), (245, 200, 115), (255, 255, 255)]
+        for k, (_, im) in enumerate(loaded):
+            sub = im.crop(crop_box)
+            a_scale = alphas[min(k, len(alphas) - 1)]
+            tr, tg, tb = tints[min(k, len(tints) - 1)]
+            r_ch, g_ch, b_ch, a_ch = sub.split()
+            if k < len(loaded) - 1:
+                r_ch = r_ch.point(lambda v, t=tr: int(v * 0.65 + t * 0.35))
+                g_ch = g_ch.point(lambda v, t=tg: int(v * 0.65 + t * 0.35))
+                b_ch = b_ch.point(lambda v, t=tb: int(v * 0.65 + t * 0.35))
+            a_ch = a_ch.point(lambda v, s=a_scale: int(v * s))
+            tinted = Image.merge("RGBA", (r_ch, g_ch, b_ch, a_ch))
+            onion_canvas = Image.alpha_composite(onion_canvas, tinted)
+        onion_rgb = onion_canvas.convert("RGB")
+        onion_rgb.thumbnail((cell_w - 8, cell_h - 8), Image.Resampling.LANCZOS)
+
+        # Right pane: high-res tight crop of worst-strain pose (or middle pose fallback)
+        wf = actions_rep.get(act_name, {}).get("mesh_strain", {}).get("worst_frame", {})
+        worst_pn = wf.get("pose") or loaded[len(loaded) // 2][0]
+        worst_im = load_plate(worst_pn) or loaded[0][1]
+        wbb = worst_im.getbbox()
+        if wbb:
+            wpad = 24
+            wc = worst_im.crop(
+                (max(0, wbb[0] - wpad), max(0, wbb[1] - wpad), min(worst_im.width, wbb[2] + wpad), min(worst_im.height, wbb[3] + wpad))
+            )
+        else:
+            wc = worst_im
+        wc.thumbnail((cell_w - 8, cell_h - 8), Image.Resampling.LANCZOS)
+        worst_bg = Image.new("RGB", (cell_w - 8, cell_h - 8), (34, 38, 48))
+        worst_bg.paste(wc, ((cell_w - 8 - wc.width) // 2, (cell_h - 8 - wc.height) // 2), wc)
+
+        y0 = header_h + r_idx * (row_head_h + cell_h + 14)
+        ms = actions_rep.get(act_name, {}).get("mesh_strain", {})
+        draw.text(
+            (16, y0 + 5),
+            f"{act_name}  |  Onion-skin poses: {[p for p, _ in loaded]}  |  Right close-up: {worst_pn} (p99={ms.get('worst_p99', 1.0):.2f}x, waist={ms.get('worst_waist_p99', 1.0):.2f}x, max={ms.get('worst_max', 1.0):.2f}x)",
+            fill="#f0e6d2",
+        )
+
+        # Paste left onion-skin
+        lx = 16
+        ly = y0 + row_head_h
+        draw.rectangle((lx, ly, lx + cell_w, ly + cell_h), fill="#222630", outline="#3c4355")
+        sheet.paste(onion_rgb, (lx + (cell_w - onion_rgb.width) // 2, ly + (cell_h - onion_rgb.height) // 2))
+
+        # Paste right close-up
+        rx = 16 + cell_w + 12
+        draw.rectangle((rx, ly, rx + cell_w, ly + cell_h), fill="#222630", outline="#3c4355")
+        sheet.paste(worst_bg, (rx + 4, ly + 4))
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_png)
+    return out_png
+
+
 def verify_class(
     config_path: Path,
     out_dir: Path,
@@ -555,6 +854,13 @@ def verify_class(
         ground_z=cfg.get("render", {}).get("ground_z", -0.95068),
         weapon_bone=cfg.get("metrics", {}).get("weapon_bone"),
     )
+    generate_strain_heatmap_sheet(
+        report,
+        out_dir / "diagnostic-strain.png",
+        focus_actions=actions,
+        camera_view=primary_cam,
+        ground_z=cfg.get("render", {}).get("ground_z", -0.95068),
+    )
 
     if plates_dir and (plates_dir / "Player_Left").is_dir():
         recipes_file = cfg.get("recipes_file")
@@ -562,6 +868,7 @@ def verify_class(
         equip_suffix = cfg["render"].get("equip_plate_suffix", "equip")
         if recipes:
             generate_filmstrip_sheet(plates_dir, recipes, out_dir / "diagnostic-filmstrip.jpg", action_names=actions, equip_suffix=equip_suffix)
+            generate_onionskin_sheet(plates_dir, recipes, report, out_dir / "diagnostic-onionskin.png", action_names=actions, equip_suffix=equip_suffix)
         metrics_file = plates_dir.parent / "metrics.json"
         if metrics_file.is_file():
             metrics = read_json(metrics_file)

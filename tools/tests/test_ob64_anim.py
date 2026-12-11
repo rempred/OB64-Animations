@@ -37,6 +37,8 @@ if HAS_PIL:
         generate_chronophoto_sheet,
         generate_donor_chronophoto,
         generate_filmstrip_sheet,
+        generate_onionskin_sheet,
+        generate_strain_heatmap_sheet,
         generate_telemetry_chart,
     )
 
@@ -393,12 +395,43 @@ class DiagnosticAndPreviewTests(unittest.TestCase):
                 self.assertGreater(chim.width, 1500)
                 self.assertGreater(chim.height, 400)
 
+            # Test Mesh Edge-Strain Heatmap & Rendered Onion-Skin sheet generation
+            skel_report["passed"] = False
+            skel_report["skin"] = {"preserve_volume": True}
+            skel_report["actions"]["40-Test-slash"]["mesh_strain"] = {
+                "worst_p99": 1.48,
+                "worst_waist_p99": 1.42,
+                "worst_max": 3.10,
+                "worst_over_peak_edges": 45,
+                "worst_frame": {
+                    "pose": "p1",
+                    "frame": 3,
+                    "bands": {"waist_pelvis": {"p99": 1.42, "max": 3.10, "over_145": 80, "over_peak": 45}},
+                    "culprits": [{"ratio": 3.10, "rest_pos": [-0.22, -0.02, -0.08], "weights": {"Root": 0.85, "Forearm.R": 0.15}}],
+                    "hot_points": [[-0.22, -0.02, -0.08, 3.10], [0.05, 0.0, 0.02, 1.65]],
+                },
+            }
+            skel_report["actions"]["40-Test-slash"]["locomotion_audit"] = {
+                "pelvis_lat_sway": 0.03,
+                "max_chest_roll_deg": 1.8,
+                "max_root_roll_deg": 0.8,
+                "max_opposing_roll_deg": 0.0,
+                "weapon_sweep_deg": 18.5,
+                "weapon_grip_travel": 0.12,
+            }
+            strain_png = generate_strain_heatmap_sheet(skel_report, root / "diagnostic-strain.png")
+            self.assertTrue(strain_png.is_file())
+            with Image.open(strain_png) as sim:
+                self.assertGreater(sim.width, 1300)
+
             recipes = {
                 "00-Idle": {"selector": 0, "schedule": [["idle_01", 6], ["idle_02", 6]]},
                 "05-Advance": {"selector": 5, "schedule": [["adv_01", 4], ["adv_02", 4]]},
             }
             strip = generate_filmstrip_sheet(plates, recipes, root / "diagnostic-filmstrip.jpg", action_names=["00-Idle", "05-Advance"])
             self.assertTrue(strip.is_file())
+            onion = generate_onionskin_sheet(plates, recipes, report, root / "diagnostic-onionskin.png", action_names=["00-Idle", "05-Advance"])
+            self.assertTrue(onion.is_file())
 
             cfg = {
                 "class_name": "UnitTestClass",

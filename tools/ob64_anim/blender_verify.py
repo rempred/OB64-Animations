@@ -1,13 +1,18 @@
 """Headless Blender geometry-level verification script (runs inside blender -b).
 
 Checks:
-  1. Skinning hygiene: unweighted vertices, >4 influences per vertex, and forbidden
-     anatomical zone weight leaks (e.g., arm weights on hip tassets or helmet).
-  2. Evaluated finger-wrap & grip clearance in weapon-local space (promoted from
-     Ronin r06 check_fit.py).
-  3. Motion continuity & joint pop detection: elbow/knee pole-vector flips and
+  1. Skinning hygiene: unweighted vertices, >4 influences per vertex, Dual-Quaternion
+     preserve-volume flag, and forbidden anatomical zone weight leaks.
+  2. Evaluated mesh edge-strain audit: measures deformed vs rest edge length ratios
+     across 5 anatomical height bands on every frame to catch waist/hip/armpit taffy
+     stretching and identify exact culprit vertex-group bone leaks.
+  3. Evaluated finger-wrap & grip clearance in weapon-local space.
+  4. Motion continuity & joint pop detection: elbow/knee pole-vector flips and
      per-frame 3D angular velocity spikes relative to torso/root.
-  4. Foot contact & gait audit: evaluated sole toe/heel drift during planted beats,
+  5. Locomotion kinematics guardrails (Advance / Return): anti-waddle checks
+     (pelvis lateral sway, torso roll, opposing pelvis/chest roll) and weapon
+     carry envelope bracket (catches both stiff frozen carries and wild flailing).
+  6. Foot contact & gait audit: evaluated sole toe/heel drift during planted beats,
      trailing toe-behind-heel extension during push-off, and vertical head bob.
 """
 
@@ -87,12 +92,30 @@ def audit_skin_weights(body_obj: bpy.types.Object, weight_cfg: dict) -> dict:
                         leaks[rule_name] += 1
                         break
 
+    arm_mods = [m for m in body_obj.modifiers if m.type == "ARMATURE"]
+    preserve_volume = bool(all(getattr(m, "use_deform_preserve_volume", False) for m in arm_mods)) if arm_mods else False
+
     return {
         "vertex_count": len(mesh.vertices),
         "unweighted_vertices": unweighted,
         "over_four_influences": over_four,
+        "preserve_volume": preserve_volume,
         "zone_leaks": leaks,
     }
+
+
+def _bone_roll_deg(pb_bone) -> float:
+    """True signed lateral roll angle (degrees) in the bone's own facing plane.
+
+    Projects the bone's local right vector (+X) onto world Z so forward pitch
+    combined with yaw twist reads 0.0 deg while true side-to-side waddle roll
+    reads the exact roll angle.
+    """
+    m = pb_bone.matrix @ pb_bone.bone.matrix_local.inverted()
+    # Local +X axis (character's left/right shoulder line) tilted in world Z measures pure lateral roll
+    right_z = float(m[2][0])
+    right_xy = math.hypot(float(m[0][0]), float(m[1][0]))
+    return math.degrees(math.atan2(right_z, max(1e-6, right_xy)))
 
 
 def _angle_deg(u: np.ndarray, v: np.ndarray) -> float:
@@ -224,6 +247,73 @@ def main() -> None:
             {"name": "Leg.L", "parent": "Root", "a": "Thigh.L", "b": "Shin.L", "c": "Foot.L"},
         ],
     )
+    # Precompute valid mesh edges (> 4mm rest length) for vectorized deformation strain audit
+    vgroups_map = {vg.index: vg.name for vg in primary_body.vertex_groups}
+    n_edges = len(mesh.edges)
+    if n_edges > 0:
+        edge_flat = np.empty(n_edges * 2, dtype=np.int32)
+        mesh.edges.foreach_get("vertices", edge_flat)
+        all_edges = edge_flat.reshape(-1, 2)
+    else:
+        all_edges = np.zeros((0, 2), dtype=np.int32)
+    if len(all_edges) > 0:
+        rest_edge_len = np.linalg.norm(rest_xyz[all_edges[:, 1]] - rest_xyz[all_edges[:, 0]], axis=1)
+        valid_edge_mask = rest_edge_len > 0.004
+        valid_edges = all_edges[valid_edge_mask]
+        valid_rest_len = rest_edge_len[valid_edge_mask].astype(np.float64)
+        valid_edge_z = 0.5 * (rest_xyz[valid_edges[:, 0], 2] + rest_xyz[valid_edges[:, 1], 2])
+    else:
+        valid_edges = np.zeros((0, 2), dtype=np.int32)
+        valid_rest_len = np.zeros((0,), dtype=np.float64)
+        valid_edge_z = np.zeros((0,), dtype=np.float64)
+
+    z_min_m = float(rest_xyz[:, 2].min()) if len(rest_xyz) else -1.0
+    z_max_m = float(rest_xyz[:, 2].max()) if len(rest_xyz) else 1.0
+    z_span = max(z_max_m - z_min_m, 1e-3)
+    x_half_span = max(float(np.abs(rest_xyz[:, 0]).max()) if len(rest_xyz) else 0.5, 0.2)
+    valid_edge_x = 0.5 * (rest_xyz[valid_edges[:, 0], 0] + rest_xyz[valid_edges[:, 1], 0]) if len(valid_edges) else np.zeros((0,), dtype=np.float64)
+    # Adaptive 5-band anatomical height partition + dedicated armored waist_core mask
+    # (isolates waist/belt/hip armor from outer wrist/elbow creases and narrow hanging crotch cloth)
+    default_bands = [
+        ("lower_legs", z_min_m - 0.01, z_min_m + 0.24 * z_span),
+        ("thighs", z_min_m + 0.24 * z_span, z_min_m + 0.40 * z_span),
+        ("waist_pelvis", z_min_m + 0.40 * z_span, z_min_m + 0.57 * z_span),
+        ("chest_shoulders", z_min_m + 0.57 * z_span, z_min_m + 0.79 * z_span),
+        ("neck_head", z_min_m + 0.79 * z_span, z_max_m + 0.01),
+    ]
+    raw_bands = vcfg.get("strain_bands")
+    if isinstance(raw_bands, list) and raw_bands:
+        strain_bands = [(str(b["name"]), float(b["z_min"]), float(b["z_max"])) for b in raw_bands]
+    else:
+        strain_bands = default_bands
+    band_masks = {bname: (valid_edge_z >= z0) & (valid_edge_z < z1) for bname, z0, z1 in strain_bands}
+    waist_z0, waist_z1 = z_min_m + 0.42 * z_span, z_min_m + 0.58 * z_span
+    waist_core_mask = (
+        (valid_edge_z >= waist_z0)
+        & (valid_edge_z <= waist_z1)
+        & (np.abs(valid_edge_x) <= min(0.26, 0.42 * x_half_span))
+        & ~((np.abs(valid_edge_x) < 0.09) & (valid_edge_z < waist_z0 + 0.08))
+    )
+
+    # Strain & locomotion guardrail thresholds (calibrated against Meshy intact armor scans)
+    check_strain = bool(vcfg.get("check_mesh_strain", True))
+    max_edge_strain_p95 = float(vcfg.get("max_edge_strain_p95", 1.65))
+    max_waist_strain_p95 = float(vcfg.get("max_waist_strain_p95", 1.42))
+    max_waist_strain_p99 = float(vcfg.get("max_waist_strain_p99", 1.60))
+    max_waist_strain_peak = float(vcfg.get("max_waist_strain_peak", 3.50))
+    max_edge_strain_peak = float(vcfg.get("max_edge_strain_peak", 14.0))
+    min_peak_strain_edges = int(vcfg.get("min_peak_strain_edges", 20))
+
+    loco_selectors = set(int(s) for s in vcfg.get("locomotion_selectors", [5, 11]))
+    check_loco = bool(vcfg.get("check_locomotion_guardrails", True))
+    max_pelvis_sway = float(vcfg.get("max_pelvis_sway", 0.055))
+    max_torso_roll_deg = float(vcfg.get("max_torso_roll_deg", 3.5))
+    max_opposing_roll_deg = float(vcfg.get("max_opposing_roll_deg", 3.0))
+    check_loco_weapon = bool(vcfg.get("locomotion_weapon_check", True)) and bool(weapon_bone and weapon_bone in pb)
+    loco_weapon_min_deg = float(vcfg.get("locomotion_weapon_min_deg", 8.0))
+    loco_weapon_max_deg = float(vcfg.get("locomotion_weapon_max_deg", 36.0))
+    loco_grip_max_travel = float(vcfg.get("locomotion_grip_max_travel", 0.24))
+
     max_pole_jump_deg = float(vcfg.get("max_pole_jump_deg", 75.0))
     max_wrist_angle_deg = float(vcfg.get("max_wrist_angle_deg", 65.0))
     max_grip_gap = float(vcfg.get("max_grip_gap", 0.008))
@@ -254,6 +344,25 @@ def main() -> None:
         worst_grip_gap = 0.0
         min_curl = 180.0
 
+        # Per-action mesh strain tracking
+        worst_strain_score = 0.0
+        worst_strain_info: dict = {}
+        worst_p95_overall = 1.0
+        worst_p99_overall = 1.0
+        worst_p95_waist = 1.0
+        worst_p99_waist = 1.0
+        worst_max_waist = 1.0
+        worst_peak_edges = 0
+        worst_max_overall = 1.0
+
+        # Per-action locomotion kinematics accumulators
+        root_xs: list[float] = []
+        chest_rolls: list[float] = []
+        root_rolls: list[float] = []
+        opposing_rolls: list[float] = []
+        weapon_dirs: list[np.ndarray] = []
+        weapon_rel_grips: list[np.ndarray] = []
+
         for idx, (frame_num, (pose_name, hold_ticks)) in enumerate(zip(keys, job["schedule"])):
             scene.frame_set(int(frame_num))
             ev = primary_body.evaluated_get(dg)
@@ -267,7 +376,121 @@ def main() -> None:
             if "Head" in pb:
                 rec["head_z"] = float((rig.matrix_world @ pb["Head"].head).z)
             if "Root" in pb:
-                rec["root_z"] = float((rig.matrix_world @ pb["Root"].head).z)
+                rh = rig.matrix_world @ pb["Root"].head
+                rec["root_z"] = float(rh.z)
+                rec["root_x"] = float(rh.x)
+                root_xs.append(float(rh.x))
+                r_roll = _bone_roll_deg(pb["Root"])
+                root_rolls.append(r_roll)
+            else:
+                r_roll = 0.0
+            if "Chest" in pb:
+                c_roll = _bone_roll_deg(pb["Chest"])
+                chest_rolls.append(c_roll)
+                rec["chest_roll_deg"] = round(c_roll, 2)
+                if c_roll * r_roll < 0.0:
+                    opposing_rolls.append(abs(c_roll - r_roll))
+            if weapon_bone and weapon_bone in pb:
+                wb = pb[weapon_bone]
+                wh = np.asarray(rig.matrix_world @ wb.head, dtype=np.float64)
+                wt = np.asarray(rig.matrix_world @ wb.tail, dtype=np.float64)
+                wdir = wt - wh
+                wn = float(np.linalg.norm(wdir))
+                if wn > 1e-6:
+                    weapon_dirs.append(wdir / wn)
+                if "Root" in pb:
+                    r_origin = np.asarray(rig.matrix_world @ pb["Root"].head, dtype=np.float64)
+                    weapon_rel_grips.append(wh - r_origin)
+
+            # Vectorized mesh edge-strain evaluation on deformed vertices
+            if check_strain and len(valid_edges) > 0:
+                def_len = np.linalg.norm(co_w[valid_edges[:, 1]] - co_w[valid_edges[:, 0]], axis=1).astype(np.float64)
+                ratios = def_len / valid_rest_len
+                p95_all = float(np.percentile(ratios, 95))
+                p99_all = float(np.percentile(ratios, 99))
+                max_all = float(ratios.max())
+                over_145 = int((ratios > 1.45).sum())
+                over_peak = int((ratios > max_edge_strain_peak).sum())
+                band_stats: dict[str, dict[str, float | int]] = {}
+                for bname, bmask in band_masks.items():
+                    if np.any(bmask):
+                        br = ratios[bmask]
+                        bp95 = float(np.percentile(br, 95))
+                        bp99 = float(np.percentile(br, 99))
+                        bmax = float(br.max())
+                        band_stats[bname] = {
+                            "p95": round(bp95, 3),
+                            "p99": round(bp99, 3),
+                            "max": round(bmax, 3),
+                            "over_145": int((br > 1.45).sum()),
+                            "over_peak": int((br > max_edge_strain_peak).sum()),
+                        }
+                if np.any(waist_core_mask):
+                    wr = ratios[waist_core_mask]
+                    wp95 = float(np.percentile(wr, 95))
+                    wp99 = float(np.percentile(wr, 99))
+                    wmax = float(wr.max())
+                    band_stats["waist_core"] = {
+                        "p95": round(wp95, 3),
+                        "p99": round(wp99, 3),
+                        "max": round(wmax, 3),
+                        "over_145": int((wr > 1.45).sum()),
+                        "over_peak": int((wr > max_waist_strain_peak).sum()),
+                    }
+                    worst_p95_waist = max(worst_p95_waist, wp95)
+                    worst_p99_waist = max(worst_p99_waist, wp99)
+                    worst_max_waist = max(worst_max_waist, wmax)
+                rec["strain_p95"] = round(p95_all, 3)
+                rec["strain_p99"] = round(p99_all, 3)
+                rec["strain_max"] = round(max_all, 3)
+                worst_p95_overall = max(worst_p95_overall, p95_all)
+                worst_p99_overall = max(worst_p99_overall, p99_all)
+                worst_max_overall = max(worst_max_overall, max_all)
+                worst_peak_edges = max(worst_peak_edges, over_peak)
+
+                # Score combines peak severity and count so worst-strain frame shows real problem areas
+                frame_score = max_all + 0.5 * p99_all + 0.002 * over_peak
+                if frame_score > worst_strain_score:
+                    worst_strain_score = frame_score
+                    # Sample up to 360 stretched edge midpoints (> 1.35x) in world space for Strain Heatmap
+                    hot_idx = np.where(ratios > 1.35)[0]
+                    hot_pts: list[list[float]] = []
+                    culprits: list[dict] = []
+                    if len(hot_idx) > 0:
+                        order = hot_idx[np.argsort(ratios[hot_idx])[::-1]]
+                        # Top 6 culprit edges with exact vertex-group bone weights
+                        for ei in order[:6]:
+                            v0, v1 = int(valid_edges[ei, 0]), int(valid_edges[ei, 1])
+                            g0 = {
+                                vgroups_map[g.group]: round(float(g.weight), 2)
+                                for g in mesh.vertices[v0].groups
+                                if g.weight > 0.02
+                            }
+                            culprits.append(
+                                {
+                                    "ratio": round(float(ratios[ei]), 2),
+                                    "rest_pos": [round(float(x), 3) for x in rest_xyz[v0]],
+                                    "weights": g0,
+                                }
+                            )
+                        step = max(1, len(order) // 360)
+                        picked = order[::step][:360]
+                        mids = 0.5 * (co_w[valid_edges[picked, 0]] + co_w[valid_edges[picked, 1]])
+                        for pt_m, r_val in zip(mids, ratios[picked]):
+                            hot_pts.append(
+                                [round(float(pt_m[0]), 4), round(float(pt_m[1]), 4), round(float(pt_m[2]), 4), round(float(r_val), 3)]
+                            )
+                    worst_strain_info = {
+                        "pose": pose_name,
+                        "frame": int(frame_num),
+                        "p99": round(p99_all, 3),
+                        "max": round(max_all, 3),
+                        "over_145_edges": over_145,
+                        "over_peak_edges": over_peak,
+                        "bands": band_stats,
+                        "culprits": culprits,
+                        "hot_points": hot_pts,
+                    }
 
             # Capture full evaluated 3D skeleton endpoints for Timelapse Skeleton / Chronophotography view
             skel: dict[str, list[list[float]]] = {}
@@ -388,12 +611,95 @@ def main() -> None:
                         if sole[hkey][1] > 0.18 and sole[tkey][2] > sole[hkey][2] + 0.04:
                             rear_ankle_issues.append({"pose": r["pose"], "side": side, "toe": sole[tkey], "heel": sole[hkey]})
 
+        # Locomotion kinematics audit (anti-waddle & weapon carry envelope)
+        pelvis_lat_sway = (max(root_xs) - min(root_xs)) if root_xs else 0.0
+        max_chest_roll = max((abs(r) for r in chest_rolls), default=0.0)
+        max_root_roll = max((abs(r) for r in root_rolls), default=0.0)
+        max_opp_roll = max(opposing_rolls, default=0.0)
+        weapon_sweep_deg = 0.0
+        if len(weapon_dirs) >= 2:
+            for i_w in range(len(weapon_dirs)):
+                for j_w in range(i_w + 1, len(weapon_dirs)):
+                    ang_w = _angle_deg(weapon_dirs[i_w], weapon_dirs[j_w])
+                    if ang_w > weapon_sweep_deg:
+                        weapon_sweep_deg = ang_w
+        weapon_grip_travel = 0.0
+        if len(weapon_rel_grips) >= 2:
+            for i_g in range(len(weapon_rel_grips)):
+                for j_g in range(i_g + 1, len(weapon_rel_grips)):
+                    d_g = float(np.linalg.norm(weapon_rel_grips[i_g] - weapon_rel_grips[j_g]))
+                    if d_g > weapon_grip_travel:
+                        weapon_grip_travel = d_g
+
+        loco_audit = {
+            "pelvis_lat_sway": round(pelvis_lat_sway, 4),
+            "max_chest_roll_deg": round(max_chest_roll, 2),
+            "max_root_roll_deg": round(max_root_roll, 2),
+            "max_opposing_roll_deg": round(max_opp_roll, 2),
+            "weapon_sweep_deg": round(weapon_sweep_deg, 2),
+            "weapon_grip_travel": round(weapon_grip_travel, 4),
+        }
+
         if worst_grip_gap > max_grip_gap:
             issues.append(f"{action_name}: hand station grip gap {worst_grip_gap:.4f} > {max_grip_gap}")
         if check_finger_wrap and worst_wrist > max_wrist_angle_deg:
             issues.append(f"{action_name}: wrist angle {worst_wrist:.1f} deg > {max_wrist_angle_deg} deg")
         if pole_spikes:
             issues.append(f"{action_name}: {len(pole_spikes)} limb pole-vector pop(s) > {max_pole_jump_deg} deg")
+
+        # Mesh edge-strain gates (calibrated to catch real waist taffy stretches & arm/tether leaks)
+        if check_strain and valid_edges.shape[0] > 0:
+            if worst_p95_overall > max_edge_strain_p95:
+                issues.append(
+                    f"{action_name}: mesh edge strain p95 {worst_p95_overall:.3f}x > {max_edge_strain_p95:.2f}x (pose={worst_strain_info.get('pose')})"
+                )
+            if worst_p95_waist > max_waist_strain_p95:
+                issues.append(
+                    f"{action_name}: waist armor stretch p95 {worst_p95_waist:.3f}x > {max_waist_strain_p95:.2f}x (pose={worst_strain_info.get('pose')})"
+                )
+            if worst_p99_waist > max_waist_strain_p99:
+                issues.append(
+                    f"{action_name}: waist armor stretch p99 {worst_p99_waist:.3f}x > {max_waist_strain_p99:.2f}x (pose={worst_strain_info.get('pose')})"
+                )
+            if worst_max_waist > max_waist_strain_peak:
+                issues.append(
+                    f"{action_name}: waist armor peak stretch {worst_max_waist:.2f}x > {max_waist_strain_peak:.2f}x (pose={worst_strain_info.get('pose')})"
+                )
+            if worst_peak_edges >= min_peak_strain_edges and worst_max_overall > max_edge_strain_peak:
+                top_c = worst_strain_info.get("culprits", [{}])[0]
+                issues.append(
+                    f"{action_name}: {worst_peak_edges} mesh edges torn/tethered > {max_edge_strain_peak:.2f}x "
+                    f"(max={worst_max_overall:.2f}x on {worst_strain_info.get('pose')}, culprit={top_c.get('weights', {})})"
+                )
+
+        # Locomotion anti-waddle & weapon carry envelope gates
+        sel_num = job.get("selector")
+        if check_loco and sel_num is not None and int(sel_num) in loco_selectors:
+            if pelvis_lat_sway > max_pelvis_sway:
+                issues.append(
+                    f"{action_name}: waddle warning: pelvis lateral sway {pelvis_lat_sway:.3f}m > {max_pelvis_sway:.3f}m"
+                )
+            if max_chest_roll > max_torso_roll_deg:
+                issues.append(
+                    f"{action_name}: waddle warning: torso roll {max_chest_roll:.1f} deg > {max_torso_roll_deg:.1f} deg"
+                )
+            if max_opp_roll > max_opposing_roll_deg:
+                issues.append(
+                    f"{action_name}: waddle/waist-twist warning: opposing chest/root roll {max_opp_roll:.1f} deg > {max_opposing_roll_deg:.1f} deg"
+                )
+            if check_loco_weapon and weapon_dirs:
+                if weapon_sweep_deg < loco_weapon_min_deg:
+                    issues.append(
+                        f"{action_name}: stiff weapon carry: blade sweep {weapon_sweep_deg:.1f} deg < {loco_weapon_min_deg:.1f} deg"
+                    )
+                if weapon_sweep_deg > loco_weapon_max_deg:
+                    issues.append(
+                        f"{action_name}: weapon flailing: blade sweep {weapon_sweep_deg:.1f} deg > {loco_weapon_max_deg:.1f} deg"
+                    )
+                if weapon_grip_travel > loco_grip_max_travel:
+                    issues.append(
+                        f"{action_name}: excessive sword-hand swing: grip travel {weapon_grip_travel:.3f}m > {loco_grip_max_travel:.3f}m"
+                    )
 
         action_reports[action_name] = {
             "selector": job.get("selector"),
@@ -406,6 +712,17 @@ def main() -> None:
             "min_finger_curl_deg": round(min_curl, 2) if min_curl < 180.0 else None,
             "pole_spikes": pole_spikes,
             "rear_ankle_warnings": rear_ankle_issues,
+            "mesh_strain": {
+                "worst_p95": round(worst_p95_overall, 3),
+                "worst_p99": round(worst_p99_overall, 3),
+                "worst_waist_p95": round(worst_p95_waist, 3),
+                "worst_waist_p99": round(worst_p99_waist, 3),
+                "worst_waist_max": round(worst_max_waist, 3),
+                "worst_max": round(worst_max_overall, 3),
+                "worst_over_peak_edges": int(worst_peak_edges),
+                "worst_frame": worst_strain_info,
+            },
+            "locomotion_audit": loco_audit,
             "telemetry": frame_telemetry,
         }
 

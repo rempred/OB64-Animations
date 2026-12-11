@@ -65,10 +65,12 @@ PYTHONPATH=tools python -m ob64_anim preview \
 ```
 
 Review these outputs carefully before moving to sprites:
-- `verify.json`: confirm `passed: true`, zero unweighted vertices, zero forbidden-zone weight leaks, zero limb pole-vector flips, and clean grip/wrist bounds.
+- `verification_report.json`: confirm `passed: true`, `preserve_volume: true` (Dual-Quaternion skinning), zero unweighted vertices, zero forbidden-zone leaks (including `waist_hip`), clean `waist_core` mesh edge-strain (`p95 <= 1.42x`, `p99 <= 1.60x`, `max <= 3.50x`), zero limb pole-vector flips, and passing locomotion anti-waddle (`sway <= 0.055 m`, `roll <= 3.5 deg`, `opposing_roll <= 3.0 deg`) and weapon-carry bracket (`8 to 36 deg` sweep, `grip <= 0.24 m`) guardrails.
+- `diagnostic-chronophoto.png`: inspect the 3-view Timelapse Skeleton (Side Profile, Front View, Combat Camera) for clean 3D arcs, spacing, and zero frozen statue holds.
+- `diagnostic-strain.png`: inspect stretched mesh edge hotspots (`> 1.35x` yellow, `> 1.70x` orange, `> 2.20x` crimson) and bone-weight culprits to catch waist taffy stretching or weight bleeds before rendering.
+- `diagnostic-onionskin.png`: inspect the 5-pose rendered armor onion-skin overlay (exposes silhouette waddle and blade sweep envelope) paired with a high-res close-up of the worst-strain pose.
 - `diagnostic-telemetry.png`: check smooth head-bob rhythm, alternating foot lifts during Advance, and flat pole-jump curve.
-- `diagnostic-filmstrip.jpg`: inspect full dual-camera motion arcs and silhouettes side by side.
-- `diagnostic-grips.jpg`: inspect close-ups of hand wrap and wrist alignment on the weapon hilt.
+- `diagnostic-filmstrip.jpg` and `diagnostic-grips.jpg`: inspect motion strips and hand/hilt close-ups.
 - `*-1080p.mp4`: watch full-size 60 fps combat playback for cadence, stride feel, and loop seams.
 
 ## 5. Stage 2 Packaging and Delivery
