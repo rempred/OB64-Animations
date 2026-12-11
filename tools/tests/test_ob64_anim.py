@@ -10,23 +10,30 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from PIL import Image
+try:
+    from PIL import Image
+
+    HAS_PIL = True
+except ImportError:
+    Image = None  # type: ignore[assignment]
+    HAS_PIL = False
 
 TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from ob64_anim.env import safe_copy_file, safe_write_bytes, safe_write_text
-from ob64_anim.preview import build_review_html, render_hd_sequence_movies
 from ob64_anim.retarget import DONOR_BONE_MAPS
-from ob64_anim.validate_importer import (
-    compose_video_rgb_stream,
-    encode_lossless_webm,
-    validate_class_archive,
-    validate_timed_track_zip,
-    verify_lossless_webm,
-)
-from ob64_anim.verify import generate_filmstrip_sheet, generate_telemetry_chart
+if HAS_PIL:
+    from ob64_anim.preview import build_review_html, render_hd_sequence_movies
+    from ob64_anim.validate_importer import (
+        compose_video_rgb_stream,
+        encode_lossless_webm,
+        validate_class_archive,
+        validate_timed_track_zip,
+        verify_lossless_webm,
+    )
+    from ob64_anim.verify import generate_filmstrip_sheet, generate_telemetry_chart
 
 try:
     import numpy as np
@@ -243,6 +250,7 @@ class ImporterAndWebMTests(unittest.TestCase):
             zf.writestr("animation.json", json.dumps(manifest, separators=(",", ":")))
         return zpath
 
+    @unittest.skipUnless(HAS_PIL, "Pillow not installed in this Python")
     def test_track_zip_webm_and_class_archive_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "TestClass"
@@ -297,6 +305,7 @@ class ImporterAndWebMTests(unittest.TestCase):
 
 
 class DiagnosticAndPreviewTests(unittest.TestCase):
+    @unittest.skipUnless(HAS_PIL, "Pillow not installed in this Python")
     def test_diagnostic_sheets_and_autoframed_1080p_mp4(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -392,6 +401,105 @@ class DiagnosticAndPreviewTests(unittest.TestCase):
                 [],
             )
             self.assertIn("UnitTestClass", html)
+
+    @unittest.skipUnless(HAS_NUMPY, "NumPy not installed in host Python")
+    def test_analytical_ik_and_weapon_arm_solvers(self) -> None:
+        from ob64_anim.ik import (
+            apply_dir,
+            apply_point,
+            distribute_arm_twist,
+            hinge_ik,
+            interp_world_transform,
+            mat4_rot_xyz,
+            mat4_translation,
+            solve_donor_run_leg_foot,
+            solve_pinned_leg,
+            solve_two_bone_ik,
+            solve_weapon_arm,
+            weapon_world_transform,
+        )
+        from ob64_anim.mesh_prep import normalize_weight_map, segment_distance, smooth_ramp
+
+        # 1) 2-bone hinge IK preserves exact bone lengths and pole direction
+        sh = np.array([-0.24, 0.0, 0.36])
+        el = np.array([-0.44, 0.02, 0.14])
+        wr = np.array([-0.58, -0.02, -0.02])
+        l1 = float(np.linalg.norm(el - sh))
+        l2 = float(np.linalg.norm(wr - el))
+        target_wr = np.array([-0.15, -0.40, 0.42])
+        mid = hinge_ik(sh, target_wr, pole_hint=[-1.0, 0.2, -0.3], len_upper=l1, len_lower=l2)
+        self.assertAlmostEqual(float(np.linalg.norm(mid - sh)), l1, places=4)
+        self.assertAlmostEqual(float(np.linalg.norm(target_wr - mid)), l2, places=4)
+
+        m_up, m_lo, _ = solve_two_bone_ik(sh, el, wr, sh, target_wr, pole_hint_dir=[-1.0, 0.2, -0.3])
+        self.assertLess(float(np.linalg.norm(apply_point(m_up, sh) - sh)), 1e-5)
+        self.assertLess(float(np.linalg.norm(apply_point(m_up, el) - mid)), 1e-5)
+        self.assertLess(float(np.linalg.norm(apply_point(m_lo, wr) - target_wr)), 1e-5)
+
+        # 2) Weapon-first 1-handed sword arm pins grip to zero gap and preserves blade direction
+        rest_grip = np.array([-0.60, -0.02, 0.02])
+        rest_blade = np.array([-0.20, -0.96, -0.20])
+        rest_edge = np.array([0.0, 0.20, -0.98])
+        tgt_grip = np.array([-0.12, -0.36, 0.54])
+        tgt_blade = np.array([0.0, 0.15, 0.99])
+        w_mat = weapon_world_transform(rest_grip, rest_blade, rest_edge, tgt_grip, tgt_blade, cut_plane_deg=0.0)
+        self.assertLess(float(np.linalg.norm(apply_point(w_mat, rest_grip) - tgt_grip)), 1e-5)
+        b_out = apply_dir(w_mat, rest_blade)
+        b_out /= np.linalg.norm(b_out)
+        b_exp = tgt_blade / np.linalg.norm(tgt_blade)
+        self.assertGreater(float(np.dot(b_out, b_exp)), 0.9999)
+
+        u_mat, f_mat, h_mat = solve_weapon_arm(
+            np.eye(4), sh, el, wr, rest_grip, w_mat, elbow_pole_world_dir=[-0.9, 0.2, -0.2]
+        )
+        self.assertLess(float(np.linalg.norm(apply_point(h_mat, rest_grip) - tgt_grip)), 1e-5)
+        self.assertLess(float(np.linalg.norm(apply_point(f_mat, wr) - apply_point(h_mat, wr))), 1e-4)
+        u_tw = distribute_arm_twist(u_mat, f_mat, sh, el, wr, share=0.45)
+        self.assertLess(float(np.linalg.norm(apply_point(u_tw, sh) - sh)), 1e-5)
+
+        # 3) Floor-pinned leg IK keeps ankle pinned while hips sink
+        hip = np.array([0.12, 0.0, -0.18])
+        knee = np.array([0.14, -0.02, -0.52])
+        ankle = np.array([0.15, 0.0, -0.84])
+        root_sunk = mat4_translation((0.0, 0.0, -0.10))
+        foot_pinned = mat4_translation((0.0, -0.08, 0.0))
+        m_th, m_sh, m_ft = solve_pinned_leg(root_sunk, hip, knee, ankle, foot_pinned, knee_pole_world_dir=[0.1, -1.0, 0.0])
+        self.assertLess(float(np.linalg.norm(apply_point(m_sh, ankle) - apply_point(m_ft, ankle))), 1e-4)
+        self.assertLess(float(np.linalg.norm(apply_point(m_th, hip) - apply_point(root_sunk, hip))), 1e-4)
+
+        # 4) Donor foot-IK run retargeter produces grounded stance and lifted swing
+        donor_bones = {
+            "Thigh.L": {"head": [0.12, 0.0, 1.0], "tail": [0.12, -0.1, 0.55], "rotation": [1, 0, 0, 0]},
+            "Shin.L": {"head": [0.12, -0.1, 0.55], "tail": [0.12, 0.0, 0.1], "rotation": [1, 0, 0, 0]},
+            "Foot.L": {"head": [0.12, -0.2, 0.35], "tail": [0.12, -0.35, 0.30], "rotation": [0.92, 0.38, 0, 0]},
+        }
+        sole_pts = np.array([[0.15, -0.22, -0.95], [0.15, 0.03, -0.95]])
+        _, _, ft_stance = solve_donor_run_leg_foot(
+            donor_bones, "L", phase=2, support_ticks=4, rest_hip=hip, rest_knee=knee, rest_ankle=ankle,
+            root_mat=mat4_translation((0, 0, -0.05)), ground_z=-0.95, sole_vertices=sole_pts
+        )
+        _, _, ft_swing = solve_donor_run_leg_foot(
+            donor_bones, "L", phase=7, support_ticks=14, rest_hip=hip, rest_knee=knee, rest_ankle=ankle,
+            root_mat=mat4_translation((0, 0, -0.02)), ground_z=-0.95, sole_vertices=sole_pts
+        )
+        stance_low = float((sole_pts @ ft_stance[2, :3] + ft_stance[2, 3]).min())
+        swing_low = float((sole_pts @ ft_swing[2, :3] + ft_swing[2, 3]).min())
+        self.assertAlmostEqual(stance_low, -0.95, places=3)
+        self.assertGreater(swing_low, -0.945)
+
+        # 5) Quaternion world interpolation & analytical smooth-ramp skinning
+        m_mid = interp_world_transform(np.eye(4), mat4_rot_xyz(0, 0, 90), 0.5, (0, 0, 0))
+        self.assertAlmostEqual(float(m_mid[0, 0]), math.cos(math.radians(45)), places=4)
+
+        r_inc = smooth_ramp(0.0, 1.0, np.array([-0.5, 0.0, 0.5, 1.0, 1.5]))
+        self.assertEqual(r_inc.tolist(), [0.0, 0.0, 0.5, 1.0, 1.0])
+        r_dec = smooth_ramp(1.0, 0.0, np.array([0.0, 0.5, 1.0]))
+        self.assertEqual(r_dec.tolist(), [1.0, 0.5, 0.0])
+        d = segment_distance(np.array([[0.0, 1.0, 0.0], [2.0, 0.0, 0.0]]), (0, 0, 0), (1, 0, 0))
+        self.assertAlmostEqual(float(d[0]), 1.0, places=5)
+        self.assertAlmostEqual(float(d[1]), 1.0, places=5)
+        wmap = normalize_weight_map({"A": np.array([0.5, 0.0]), "B": np.array([0.5, 0.0])}, fallback_bone="A")
+        self.assertAlmostEqual(float(wmap["A"][1]), 1.0, places=5)
 
 
 if __name__ == "__main__":

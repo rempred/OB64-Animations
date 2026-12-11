@@ -1,12 +1,112 @@
-"""Headless Meshy AI mesh preparation, zone-clamped skinning, and joint-limit helpers.
+"""Headless Meshy AI mesh preparation, analytical smooth-ramp skinning, and joint-limit helpers.
 
-Designed to run inside background Blender Python (blender -b) when setting up a
-new Meshy or custom character mesh before rigging and retargeting.
+Preferred skinning path (proven on Ronin and Crone):
+  1. Keep the mesh watertight and intact (never delete faces across seams).
+  2. Compute smooth analytical cubic-Hermite weight fields (`smooth_ramp`, `segment_distance`)
+     and assign them directly with `assign_analytical_weights_in_blender`.
+  3. Apply uniform rigid plate locks (`lock_rigid_plate_weights_in_blender`) on helmets,
+     cuirasses, hip plates, and shields so engraved details stay parallel without distortion.
+
+Legacy cage transfer (`sanitize_meshy_mesh_in_blender` + `transfer_weights_from_cage_in_blender`)
+remains available only as a fallback when analytical segmentation is impractical.
 """
 
 from __future__ import annotations
 
 import math
+from typing import Iterable
+
+import numpy as np
+
+
+def smooth_ramp(a: float, b: float, values: np.ndarray) -> np.ndarray:
+    """Cubic Hermite smoothstep mapping `a -> 0` and `b -> 1` (works for a < b or a > b)."""
+    arr = np.asarray(values, dtype=np.float64)
+    denom = float(b - a)
+    if abs(denom) < 1e-12:
+        return (arr >= b).astype(np.float64)
+    t = np.clip((arr - float(a)) / denom, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def segment_distance(points: np.ndarray, seg_a: Iterable[float], seg_b: Iterable[float]) -> np.ndarray:
+    """Vectorized Euclidean distance from `(N, 3)` points to 3D line segment `[seg_a, seg_b]`."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    a = np.asarray(seg_a, dtype=np.float64).reshape(3)
+    d = np.asarray(seg_b, dtype=np.float64).reshape(3) - a
+    dd = float(np.dot(d, d))
+    if dd < 1e-12:
+        return np.linalg.norm(pts - a, axis=1)
+    t = np.clip(((pts - a) @ d) / dd, 0.0, 1.0)
+    return np.linalg.norm(pts - a - t[:, None] * d[None, :], axis=1)
+
+
+def normalize_weight_map(
+    weights: dict[str, np.ndarray],
+    max_influences: int = 4,
+    fallback_bone: str = "Root",
+) -> dict[str, np.ndarray]:
+    """Normalize a dictionary of per-bone weight arrays to sum=1.0 with <= `max_influences`."""
+    names = list(weights.keys())
+    if not names:
+        return {}
+    n_verts = len(weights[names[0]])
+    mat = np.stack([np.clip(np.asarray(weights[n], dtype=np.float64), 0.0, 1.0) for n in names], axis=1)
+
+    if max_influences < len(names):
+        order = np.argsort(mat, axis=1)
+        drop_cols = order[:, : len(names) - max_influences]
+        rows = np.arange(n_verts)[:, None]
+        mat[rows, drop_cols] = 0.0
+
+    totals = mat.sum(axis=1)
+    zero_mask = totals < 1e-6
+    if np.any(zero_mask):
+        fb_idx = names.index(fallback_bone) if fallback_bone in names else 0
+        mat[zero_mask, fb_idx] = 1.0
+        totals = mat.sum(axis=1)
+
+    mat /= totals[:, None]
+    return {name: mat[:, i] for i, name in enumerate(names)}
+
+
+def assign_analytical_weights_in_blender(
+    mesh_obj,
+    weights: dict[str, np.ndarray],
+    quant_steps: int = 100,
+    max_influences: int = 4,
+    fallback_bone: str = "Root",
+) -> None:
+    """Assign clean quantized analytical weight fields directly onto a Blender mesh object."""
+    normed = normalize_weight_map(weights, max_influences=max_influences, fallback_bone=fallback_bone)
+    mesh_obj.vertex_groups.clear()
+    for name, arr in normed.items():
+        group = mesh_obj.vertex_groups.new(name=name)
+        q = np.rint(arr * float(quant_steps)).astype(np.int32)
+        for val in np.unique(q):
+            if int(val) > 0:
+                group.add(np.flatnonzero(q == val).tolist(), float(val) / float(quant_steps), "REPLACE")
+
+
+def lock_rigid_plate_weights_in_blender(
+    mesh_obj,
+    vertex_indices: Iterable[int],
+    bone_weights: dict[str, float],
+) -> None:
+    """Assign uniform rigid weights across a plate (helmet, cuirass, hip tasset, shield)."""
+    ids = [int(i) for i in vertex_indices]
+    if not ids:
+        return
+    for vg in mesh_obj.vertex_groups:
+        vg.remove(ids)
+    total = sum(max(0.0, float(w)) for w in bone_weights.values())
+    if total <= 1e-8:
+        return
+    for bname, w in bone_weights.items():
+        if float(w) <= 0.0:
+            continue
+        vg = mesh_obj.vertex_groups.get(bname) or mesh_obj.vertex_groups.new(name=bname)
+        vg.add(ids, float(w) / total, "REPLACE")
 
 
 def sanitize_meshy_mesh_in_blender(

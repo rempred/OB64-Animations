@@ -22,21 +22,24 @@ Key rules for headless scripting:
 
 ## 2. Choose the Right Motion Strategy
 
+Never pose humanoid legs or weapon attacks with raw forward-kinematics (FK) Euler angle tables, and never chop faces out of a mesh to fight bad automatic weights. Use `ob64_anim.mesh_prep` (smooth analytical `smooth_ramp` skinning + rigid plate locks) and `ob64_anim.ik` (world-space 2-bone analytical IK):
+
 | Motion Type | Starting Method | What to Inspect |
 |---|---|---|
-| Reused or re-ordered poses | Reference approved poses in the target sequence with explicit 60 Hz holds. | Entry and exit seams, cadence, and whether screen translation belongs to the game engine. |
-| Short hit, guard, dodge, or attack | Block the starting pose, peak silhouette, impact frame, and recovery exit with stepped keys, then flesh out 9 to 20 poses defining the arc. | Line of force, balance over planted feet, readable silhouette in BOTH combat cameras, and weapon clearance. |
-| Cyclic walk, advance, or run | Start from a curated CC0 donor action (`ob64_anim sample-donor`, see [DONOR_LIBRARY.md](DONOR_LIBRARY.md)), retarget onto the class rig, then adjust poise, stride, and grip. | Foot plants, zero sliding, trailing rear-ankle extension (avoid flexed toes hovering mid-air), torso lean, head bob, and cycle seam. |
-| Weapon or two-handed grip arc | Constrain or drive the weapon bone smoothly through the arc and solve hand stations / wrist alignment along the shaft. | Wrist angle limits (`<= 65 deg`), finger curl wrapping the hilt, grip gap (`<= 0.008`), and zero shoulder/pauldron tearing. |
+| Reused or re-ordered poses | Reference approved world-space anchor poses with explicit 60 Hz OB64 holds. | Entry and exit seams, cadence, and whether screen translation belongs to the game engine. |
+| Short hit, guard, dodge, or attack | Author world-space anchor poses (exact root shift/twist, floor-pinned 3D feet via `solve_pinned_leg`, weapon grip + cutting-plane blade vector via `weapon_world_transform` + `solve_weapon_arm`), then interpolate with `interp_world_transform` and re-solve IK on every sample. Use real OB64 beat spacing (anticipation hold, 1-to-2 tick explosive swing, weighty follow-through). | Line of force, zero foot skating over planted intervals, smooth pauldron/elbow roll, readable silhouette in active combat cameras, and weapon clearance. |
+| Cyclic walk, advance, or run | Sample a curated CC0 donor (`ob64_anim sample-donor`, see [DONOR_LIBRARY.md](DONOR_LIBRARY.md)) and retarget via `ob64_anim.ik.solve_donor_run_leg_foot()` (stance-foot ground lock, heel/toe contact roll, and rear-ankle plantarflexed extension) with asymmetric OB64 run holds (such as `[2,2,2,2,2,1,1,1,1,2]`). | Planted stance contact without sliding, trailing rear-ankle extension, kneecap alignment with travel plane, torso lean, head bob, and cycle seam. |
+| Weapon or two-handed grip arc | Drive the weapon bone along its 3D arc first, lock the hand rigidly to the hilt, solve shoulder -> elbow -> wrist IK, and distribute forearm roll (`distribute_arm_twist(..., share=0.45)`). | Wrist angle limits (`<= 65 deg`), hand wrap around hilt, grip gap (`<= 0.008`), and zero shoulder/pauldron folding. |
 | Sustained status state (Sleep, Paralysis, Petrification) | Author entry transition, held/looping state, and recovery release as distinct sequences. | Readability of the held state at 1x sprite size and clean return into Idle. |
 
 ## 3. Authoring and Revision Loop
 
-1. **Pose against both combat cameras:** OB64 shows units from `Player_Left` and `Enemy_Right` orthographic angles. A sword swing or shield block that looks clean from `Player_Left` can hide behind the torso or clip a shoulder pad from `Enemy_Right`. Check both cameras every revision.
-2. **Establish root weight shift first:** Set pelvis height, tilt, and planted foot contacts before layering upper torso twist, arms, head counter-rotation, and weapon trajectory.
-3. **Add deterministic secondary motion:** For helmet plumes, hair, cloaks, and tails, compute looping follow-through using `ob64_anim.spring.simulate_spring_chain()` (two full warm-up cycles ensure exact loop closure without viewport physics caches).
-4. **Use camera-driven faction shaders:** Wire `Player_Left` (blue) and `Enemy_Right` (red) packed textures through a `Combat side` MixRGB node driven by `scene.camera["enemy_palette"]` using `ob64_anim.faction`. Switching the active camera swaps faction colors automatically with no external file paths.
-5. **Separate Blender poses from 60 Hz presentation holds:** Store stepped poses at integer frames (for example frames `1..N`) and record the `(pose_name, hold_ticks)` schedule inside `armature["sequence_recipe"]` (JSON string) or a companion `recipes.json`.
+1. **Prove the Core 3 motions at 1080p before building all 28 sequences:** Author and visually approve `00-Idle`, `05-Advance`, and the primary attack (`40-*`) first, inspecting close-ups of armor deformation and dense frame-by-frame motion strips. Only expand to all 25+ remaining actions once the rig skinning, planted foot IK, run weight, and weapon arc look genuinely grounded.
+2. **Pose against active combat cameras:** OB64 shows units from `Player_Left` and `Enemy_Right` orthographic angles. Verify every silhouette from all target cameras.
+3. **Establish root weight shift and floor-pinned feet first:** Place pelvis height/tilt and pinned 3D foot positions via `solve_pinned_leg` before layering torso twist, arms, counter-phased secondary head motion, and weapon trajectory.
+4. **Add deterministic secondary motion:** For helmet plumes, hair, cloaks, tabards, and tails, compute looping follow-through using `ob64_anim.spring.simulate_spring_chain()` (two full warm-up cycles ensure exact loop closure without viewport physics caches).
+5. **Use camera-driven faction shaders:** Wire `Player_Left` (blue) and `Enemy_Right` (red) packed textures through a `Combat side` MixRGB node driven by `scene.camera["enemy_palette"]` using `ob64_anim.faction`. Switching the active camera swaps faction colors automatically with no external file paths.
+6. **Separate Blender poses from 60 Hz presentation holds:** Store stepped quaternion poses (`CONSTANT` interpolation via `set_action_constant_interpolation`) at integer frames and record the `(pose_name, hold_ticks)` schedule inside `armature["sequence_recipe"]` (JSON string) and a companion `recipes.json`.
 
 ## 4. Stage 1 Review Gate (1080p Full-Size + Geometry Diagnostics)
 

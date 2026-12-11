@@ -11,10 +11,11 @@ Use this checklist to create a brand-new combat class from scratch using the sha
 ## 2. Prepare the Character Mesh and Rig (Inside `_work/<Class>/`)
 
 1. Copy [class-config.example.json](class-config.example.json) to `Blender-Sources/<Class>/class-config.json` and edit mesh names, weapon item IDs, canvas, anchor, and cameras.
-2. If starting from an AI-generated mesh (such as Meshy), run the headless mesh prep utilities in `tools/ob64_anim/mesh_prep.py`:
-   - Merge seam vertices (`remove_doubles`) so cloth/armor shells deform cleanly.
-   - Build a decimated bind cage (`~6k` faces), bind to the canonical OB64 humanoid armature (`Root`, `Chest`, `Head`, `Upper arm.L/R`, `Forearm.L/R`, `Hand.L/R`, `Thigh.L/R`, `Shin.L/R`, `Foot.L/R`, plus optional finger/cape/tail/weapon bones), and transfer weights to the full-detail mesh via `DATA_TRANSFER`.
-   - Zero forbidden-zone skin weight leaks (helmet/head, rigid pauldrons, torso/belt) and install anatomical `LIMIT_ROTATION` constraints on knees, elbows, wrists, and ankles.
+2. Prepare and skin the character mesh cleanly using `tools/ob64_anim/mesh_prep.py`:
+   - Keep the mesh intact and watertight (do **not** delete faces across seams). Merge split UV seam duplicates gently only if needed (`sanitize_meshy_mesh_in_blender`).
+   - Build the canonical OB64 humanoid armature (`Root`, `Chest`, `Head`, `Upper arm.L/R`, `Forearm.L/R`, `Hand.L/R`, `Thigh.L/R`, `Shin.L/R`, `Foot.L/R`, plus optional cloth/plume/weapon bones).
+   - Compute smooth analytical cubic-Hermite weight fields (`smooth_ramp`, `segment_distance`, `assign_analytical_weights_in_blender`) and lock rigid plates uniformly (`lock_rigid_plate_weights_in_blender` for helmet, cuirass, hip tassets, shields) instead of relying on raw `ARMATURE_AUTO` weights.
+   - Install anatomical `LIMIT_ROTATION` constraints on elbows, wrists, knees, and ankles.
 3. Paint or remap Player Blue (`Player_Left`) and Enemy Red (`Enemy_Right`) albedo textures using `tools/ob64_anim/faction.py` and wire the camera-driven `Combat side` MixRGB shader so switching `scene.camera` flips faction colors automatically. Pack all textures into the `.blend`.
 
 ## 3. Author Motions (Donor-First + 9-20 Pose Density)
@@ -31,7 +32,10 @@ Use this checklist to create a brand-new combat class from scratch using the sha
      --armature CharacterArmature --action Run \
      --preset quaternius_knight --out _work/<Class>/donor_run.json
    ```
-3. Author stepped 60 Hz actions (9 to 20 poses per sequence) in a single multi-action `.blend`, storing the action schedule map in `armature["sequence_recipe"]`. Use `tools/ob64_anim/spring.py` for looping secondary motion (plumes, hair, cloaks, tails).
+3. Author motions using **world-space analytical 2-bone IK** (`tools/ob64_anim/ik.py`) rather than raw FK Euler angle dictionaries:
+   - Pin feet in 3D via `solve_pinned_leg()`, place weapons along true 3D cutting planes via `weapon_world_transform()` + `solve_weapon_arm()` + `distribute_arm_twist()`, and retarget `05-Advance` via `solve_donor_run_leg_foot()` with asymmetric OB64 holds.
+   - Interpolate anchor poses via `interp_world_transform()` (re-solving IK on every sample), apply quaternion keys via `apply_world_transforms_in_blender()`, and use `tools/ob64_anim/spring.py` for looping secondary motion (plumes, hair, cloaks, tabards).
+   - **Core Motion Proof first:** Render and visually approve `00-Idle`, `05-Advance`, and the primary attack (`40-*`) at 1080p before authoring the remaining 25+ sequences.
 
 ## 4. Stage 1 Review Gate: 1080p Full-Size and Diagnostic Sheets
 
